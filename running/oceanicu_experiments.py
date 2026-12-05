@@ -640,7 +640,8 @@ def cmd_kill(args: argparse.Namespace) -> int:
         rt.finish_chunk(conn, experiment_id=args.experiment_id, chunk_index=chunk_index,
                          exit_code=rt.EXIT_CODE_KILLED, nan_detected=False, user=user)
     print(f"{args.experiment_id}: chunk {chunk_index} (SLURM job {job_id}) killed and marked failed. "
-          f"Use 'rerun --from-current' (or --from-chunk/--from-scratch) to redo it once ready.")
+          f"Resubmit it (submit-chunk) to continue from its newest complete restart snapshot, "
+          f"or 'rerun --from-current' (or --from-chunk/--from-scratch) to redo it whole.")
     return 0
 
 

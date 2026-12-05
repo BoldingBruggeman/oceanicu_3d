@@ -9,9 +9,11 @@ complete, so `rerun --from-snapshot` (chunk_runner.py) can continue from there i
 of redoing the whole chunk.
 
 A record counts as complete when every time-dependent variable can be read at that
-index and has as many missing (masked or NaN) values as in the first record -- an
-unwritten or half-written variable has more. The first record has nothing to compare
-against: it counts as complete when no time-dependent variable is missing entirely.
+index and has no more missing (masked or NaN) values than that variable's best record
+in the file -- an unwritten or half-written variable has more. Comparing with the best
+record rather than the first keeps a field that starts out partly undefined (e.g. not
+yet computed when the initial state is saved) from making every later record look
+incomplete.
 
 Needs netCDF4 (the pygetm environment chunk_runner.py runs in), imported lazily so the
 stdlib-only registry tools can import this module's callers.
@@ -96,27 +98,35 @@ def inspect_restart(path: str | Path) -> Inspection:
 
         times_masked = np.ma.getmaskarray(raw)
         timed = [v for v in nc.variables.values() if v.dimensions and v.dimensions[0] == "time" and v.name != "time"]
-        result = Inspection(path, readable=True)
-        reference: dict[str, int] = {}
+        # missing[i][name]: missing values of variable *name* in record i, or the read error.
+        missing: list[dict[str, Any]] = []
         for i in range(len(raw)):
+            counts: dict[str, Any] = {}
+            if not times_masked[i]:
+                for v in timed:
+                    try:
+                        counts[v.name] = _n_missing(v[i])
+                    except Exception as exc:
+                        counts[v.name] = exc
+            missing.append(counts)
+        best = {}
+        for counts in missing:
+            for name, n in counts.items():
+                if isinstance(n, int):
+                    best[name] = min(n, best.get(name, n))
+        result = Inspection(path, readable=True)
+        for i, counts in enumerate(missing):
             if times_masked[i]:
                 result.snapshots.append(Snapshot(i, None, False, "time not written"))
                 continue
             reason = ""
             for v in timed:
-                try:
-                    n = _n_missing(v[i])
-                except Exception as exc:
-                    reason = f"{v.name} not readable ({type(exc).__name__})"
+                n = counts[v.name]
+                if not isinstance(n, int):
+                    reason = f"{v.name} not readable ({type(n).__name__})"
                     break
-                size = int(np.prod(v.shape[1:])) if v.ndim > 1 else 1
-                if i == 0:
-                    reference[v.name] = n
-                    if n == size:
-                        reason = f"{v.name} not written"
-                        break
-                elif n != reference.get(v.name, n):
-                    reason = f"{v.name} has {n - reference[v.name]:+d} missing values"
+                if n > best[v.name]:
+                    reason = f"{v.name} has {n - best[v.name]:+d} missing values"
                     break
             result.snapshots.append(Snapshot(i, times[i], not reason, reason))
         return result

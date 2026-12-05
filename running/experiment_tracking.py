@@ -59,6 +59,11 @@ EXIT_CODE_ORPHANED = -2  # chunk_runner.py / reap_orphaned_chunks.py: SLURM job 
 EXIT_CODE_STALLED = -3  # former health_check.py (removed); kept to label old rows
 EXIT_CODE_RUNNER_ERROR = -4  # chunk_runner.py: its own exception after start_chunk() (e.g. srun missing, disk full)
 
+# A chunk stopped from outside (scancel, maintenance, node failure), not by a failure of
+# its own: the next chunk_runner.py start continues it from its newest complete restart
+# snapshot, as `rerun --from-snapshot` would, without a rerun first.
+INTERRUPTED_EXIT_CODES = (EXIT_CODE_KILLED, EXIT_CODE_ORPHANED)
+
 EXIT_CODE_LABELS = {
     0: "ok",
     EXIT_CODE_KILLED: "killed",

@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import shutil
 import socket
 import sqlite3
@@ -185,6 +186,61 @@ def _main_standalone(args: argparse.Namespace) -> int:
     return 0 if result.returncode == 0 else 2
 
 
+class _Tee:
+    """Write to the original stream and to a log file both (flushed per write, so a
+    killed job keeps everything up to the kill)."""
+
+    def __init__(self, stream, log):
+        self._stream, self._log = stream, log
+
+    def write(self, text):
+        self._stream.write(text)
+        try:
+            self._log.write(text)
+            self._log.flush()
+        except (OSError, ValueError):
+            pass
+        return len(text)
+
+    def flush(self):
+        self._stream.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+RUNNER_LOG = "chunk_runner.log"
+
+
+def _log_to_experiment_root(experiment_root: Path, slurm_job_id: Optional[str]) -> None:
+    """Append this run's stdout/stderr to <experiment_root>/chunk_runner.log, which
+    push_experiment_logs.sh syncs to bb-server1 with the getm logs: what chunk_runner
+    decided (resume, redo, refuse) is otherwise only in the SLURM output on the HPC."""
+    try:
+        log = open(experiment_root / RUNNER_LOG, "a", buffering=1)
+    except OSError as exc:
+        print(f"WARNING: can't write {experiment_root / RUNNER_LOG}: {exc}", file=sys.stderr)
+        return
+    log.write(f"\n=== {datetime.now().isoformat(timespec='seconds')} host={socket.gethostname()} "
+              f"slurm_job_id={slurm_job_id or '-'}\n")
+    sys.stdout = _Tee(sys.stdout, log)
+    sys.stderr = _Tee(sys.stderr, log)
+
+
+def _copy_slurm_output(chunk_dir: Path, slurm_job_id: Optional[str]) -> None:
+    """Copy the job's SLURM output (sbatch's default slurm-<jobid>.out in the submit
+    directory) into chunk_dir, where push_experiment_logs.sh picks it up: it holds the
+    launcher's own messages (srun/MPI aborts) that no getm log has."""
+    if not slurm_job_id:
+        return
+    src = Path(os.environ.get("SLURM_SUBMIT_DIR", ".")) / f"slurm-{slurm_job_id}.out"
+    try:
+        if src.is_file() and chunk_dir.is_dir():
+            shutil.copy2(src, chunk_dir / src.name)
+    except OSError as exc:
+        print(f"WARNING: can't copy {src} to {chunk_dir}: {exc}", file=sys.stderr)
+
+
 def _main_tracked(args: argparse.Namespace) -> int:
     import experiment_tracking as rt
 
@@ -228,16 +284,23 @@ def _main_tracked(args: argparse.Namespace) -> int:
             print(check_inputs.format_report(report))
             return 0 if report.ok else 2
 
+        if not args.dry_run:
+            _log_to_experiment_root(experiment_root_path, args.slurm_job_id)
+
         if rt.is_paused(conn, args.experiment_id, experiment["experiment_root"]):
             print(f"{args.experiment_id}: paused (control or PAUSE sentinel) -- not starting a new chunk.")
             return 1
 
         # Lock: no new chunk while one is recorded as running, unless its
         # job is gone (or too old to excuse an unavailable squeue) -- then it
-        # is marked failed (orphaned) and left for a human rerun.
+        # was interrupted (maintenance, node failure, scancel) and is marked
+        # failed (orphaned), to be continued from its snapshots below.
         running = rt.get_running_chunk(conn, args.experiment_id)
         if running is not None:
-            state = rt.chunk_orphan_state(running)
+            # SLURM requeues a job hit by a node failure under its own job id: then
+            # the running chunk is this very job's earlier, interrupted run.
+            requeued = bool(args.slurm_job_id) and str(running["slurm_job_id"]) == str(args.slurm_job_id)
+            state = "orphaned" if requeued else rt.chunk_orphan_state(running)
             if state == "alive":
                 print(f"{args.experiment_id}: chunk {running['chunk_index']} is already running "
                       f"(SLURM job {running['slurm_job_id']}) -- not starting another.",
@@ -250,18 +313,21 @@ def _main_tracked(args: argparse.Namespace) -> int:
                       file=sys.stderr)
                 return 1
 
-            print(f"{args.experiment_id}: chunk {running['chunk_index']} was marked running but its "
-                  f"SLURM job is no longer active -- treating as crashed/orphaned.",
-                  file=sys.stderr)
+            if requeued:
+                print(f"{args.experiment_id}: chunk {running['chunk_index']} was marked running by this "
+                      f"same SLURM job {args.slurm_job_id}, now requeued -- its earlier run was interrupted.")
+            else:
+                print(f"{args.experiment_id}: chunk {running['chunk_index']} was marked running but its "
+                      f"SLURM job {running['slurm_job_id']} is no longer active -- it was interrupted.")
             rt.finish_chunk(conn, experiment_id=args.experiment_id, chunk_index=running["chunk_index"],
                              exit_code=rt.EXIT_CODE_ORPHANED, nan_detected=False, user=user)
-            print(f"Marked failed. Investigate, then "
-                  f"'oceanicu_experiments.py rerun --experiment-id {args.experiment_id} --from-current' to redo it.",
-                  file=sys.stderr)
-            return 2
 
-        if experiment.get("resume_from_snapshot"):
-            done = _resume_from_snapshot(conn, args, experiment, user)
+        chunks = rt.list_chunks(conn, args.experiment_id)
+        last = chunks[-1] if chunks else None
+        interrupted = (last is not None and last["status"] == "failed"
+                       and last["exit_code"] in rt.INTERRUPTED_EXIT_CODES)
+        if experiment.get("resume_from_snapshot") or interrupted:
+            done = _resume_from_snapshot(conn, args, experiment, user, last)
             if done is not None:
                 return done
             experiment["next_load_restart_time"] = rt.get_experiment(conn, args.experiment_id)["next_load_restart_time"]
@@ -376,6 +442,8 @@ def _main_tracked(args: argparse.Namespace) -> int:
         traceback.print_exc()
         exit_code = rt.EXIT_CODE_RUNNER_ERROR
 
+    print(f"{args.experiment_id}: chunk {chunk_index} exit_code={exit_code}")
+    _copy_slurm_output(chunk_dir, args.slurm_job_id)
     with rt.connect(args.db) as conn:
         rt.finish_chunk(
             conn, experiment_id=args.experiment_id, chunk_index=chunk_index,
@@ -385,35 +453,46 @@ def _main_tracked(args: argparse.Namespace) -> int:
     return 0 if exit_code == 0 else 2
 
 
-def _resume_from_snapshot(conn, args: argparse.Namespace, experiment: dict, user: str) -> Optional[int]:
-    """Act on `rerun --from-snapshot`: keep the interrupted last chunk up to its
-    newest complete restart snapshot (or the one asked for), so this run
-    continues from there; with no usable snapshot, redo that chunk whole.
-    Returns an exit code to stop with (dry run), or None to go on normally."""
+def _resume_from_snapshot(conn, args: argparse.Namespace, experiment: dict, user: str,
+                          last) -> Optional[int]:
+    """Continue the interrupted last chunk *last* from its newest complete restart
+    snapshot (or the one `rerun --from-snapshot --restart-time` asked for): keep it
+    as done up to there, so this run starts at the snapshot. With no usable snapshot,
+    redo that chunk whole. Done for `rerun --from-snapshot`, and on its own for a
+    chunk stopped from outside (rt.INTERRUPTED_EXIT_CODES: maintenance, node failure,
+    scancel). Returns an exit code to stop with (dry run), or None to go on."""
     import experiment_tracking as rt
     import restart_snapshots
 
-    chunks = rt.list_chunks(conn, args.experiment_id)
-    last = chunks[-1] if chunks else None
     if last is None or last["status"] != "failed":
         # Nothing interrupted to resume (e.g. edited by hand since): forget the request.
         if not args.dry_run:
-            rt.abandon_snapshot_resume(conn, args.experiment_id, chunk_index=len(chunks),
+            rt.abandon_snapshot_resume(conn, args.experiment_id, chunk_index=len(rt.list_chunks(conn, args.experiment_id)),
                                        reason="no interrupted last chunk", user=user)
         return None
 
-    requested = experiment.get("next_load_restart_time")
-    inspection = restart_snapshots.inspect_restart(last["save_restart"])
-    snapshot, reason = restart_snapshots.last_complete_snapshot(inspection, requested)
-    if snapshot is not None and not snapshot.at_midnight:
-        snapshot, reason = None, f"snapshot {snapshot.iso} is not at midnight (chunk dates are whole days)"
-    if snapshot is not None and not (last["start"] < snapshot.date < last["stop"]):
-        snapshot, reason = None, (f"snapshot {snapshot.date} is not after the chunk's start "
-                                  f"({last['start']} -> {last['stop']}), nothing gained")
-
-    print(f"{args.experiment_id}: chunk {last['chunk_index']} ({last['start']} -> {last['stop']}) was interrupted.")
-    print(f"  restart: {inspection.summary()}")
-    outputs = restart_snapshots.output_file_report(last["chunk_dir"], exclude=(Path(last["save_restart"]).name,))
+    requested = experiment.get("next_load_restart_time") if experiment.get("resume_from_snapshot") else None
+    if not args.dry_run:
+        _copy_slurm_output(Path(last["chunk_dir"]), last["slurm_job_id"])  # the interrupted job never copied its own
+    print(f"{args.experiment_id}: chunk {last['chunk_index']} ({last['start']} -> {last['stop']}, "
+          f"exit_code={rt.describe_exit_code(last['exit_code'])}) was interrupted.")
+    outputs: list[str] = []
+    try:
+        inspection = restart_snapshots.inspect_restart(last["save_restart"])
+        print(f"  restart: {inspection.summary()}")
+        snapshot, reason = restart_snapshots.last_complete_snapshot(inspection, requested)
+        if snapshot is not None and not snapshot.at_midnight:
+            snapshot, reason = None, f"snapshot {snapshot.iso} is not at midnight (chunk dates are whole days)"
+        if snapshot is not None and not (last["start"] < snapshot.date < last["stop"]):
+            snapshot, reason = None, (f"snapshot {snapshot.date} is not after the chunk's start "
+                                      f"({last['start']} -> {last['stop']}), nothing gained")
+    except Exception as exc:
+        traceback.print_exc()
+        snapshot, reason = None, f"inspecting {last['save_restart']} failed: {type(exc).__name__}: {exc}"
+    try:  # for the human only: never decides anything
+        outputs = restart_snapshots.output_file_report(last["chunk_dir"], exclude=(Path(last["save_restart"]).name,))
+    except Exception as exc:
+        outputs = [f"output files not inspected ({type(exc).__name__}: {exc})"]
     for line in outputs:
         print(f"  output:  {line}")
     if snapshot is not None:

@@ -230,3 +230,94 @@ def test_cli_queue_round_trip(env, tmp_path):
     import get_commands_and_update_registry as g
 
     assert "--from-snapshot" in g._args_dict_to_cli(entry["args"])
+
+
+# --- automatic resume of an interrupted chunk (no rerun first) ---------------------------
+
+def test_first_record_partly_undefined_does_not_spoil_later_ones(tmp_path):
+    """A field only partly defined in the initial record (e.g. not yet computed) is fully
+    defined later: the later records are complete -- the best record is the reference."""
+    p = tmp_path / "r.nc"
+    _write_restart(p, [2011, 2012, 2013])
+    with netCDF4.Dataset(p, "a") as nc:
+        first = nc["temp"][0]
+        first[0, 0, 1] = np.ma.masked
+        nc["temp"][0] = first
+    ins = restart_snapshots.inspect_restart(p)
+    assert [s.complete for s in ins.snapshots] == [False, True, True]
+
+
+def test_killed_chunk_continues_from_snapshot_on_resubmit(env, tmp_path):
+    db, root = env
+    _start_chunk0_interrupted(db, root)
+    with rt.connect(db) as conn:
+        rt.finish_chunk(conn, experiment_id=EXP, chunk_index=0, exit_code=rt.EXIT_CODE_KILLED)
+    r = _run(db, path=_no_launcher(tmp_path))
+    assert "continuing from its snapshot 2014-01-01T00:00:00" in r.stdout, r.stderr
+    with rt.connect(db) as conn:
+        c0, c1 = rt.get_chunk(conn, EXP, 0), rt.get_chunk(conn, EXP, 1)
+    assert c0["status"] == "done" and c0["stop"] == "2014-01-01"
+    assert c1["start"] == "2014-01-01" and c1["load_restart_time"] == "2014-01-01T00:00:00"
+    log = (root / "chunk_runner.log").read_text()
+    assert "continuing from its snapshot 2014-01-01T00:00:00" in log
+
+
+def test_requeued_job_continues_its_own_interrupted_chunk(env, tmp_path):
+    """SLURM requeued the job (node failure/maintenance) under its own id: the chunk it
+    left marked running is its own earlier run, not a live one to back off from."""
+    db, root = env
+    _start_chunk0_interrupted(db, root)
+    with rt.connect(db) as conn:
+        conn.execute("UPDATE chunks SET slurm_job_id = '4242' WHERE experiment_id = ?", (EXP,))
+        conn.commit()
+    submit = tmp_path / "submit"
+    submit.mkdir()
+    (submit / "slurm-4242.out").write_text("srun: error: node lost\n")
+    env_path = _no_launcher(tmp_path)
+    r = subprocess.run(
+        [sys.executable, str(HERE / "chunk_runner.py"), "--db", str(db), "--experiment-id", EXP,
+         "--slurm-job-id", "4242"],
+        capture_output=True, text=True,
+        env=dict(os.environ, OCEANICU_DB_BACKUP_EVERY_N_WRITES="0", PATH=env_path, SLURM_SUBMIT_DIR=str(submit)),
+    )
+    assert "now requeued" in r.stdout, r.stderr
+    assert "continuing from its snapshot 2014-01-01T00:00:00" in r.stdout
+    with rt.connect(db) as conn:
+        c0, c1 = rt.get_chunk(conn, EXP, 0), rt.get_chunk(conn, EXP, 1)
+    assert c0["status"] == "done" and c0["exit_code"] == rt.EXIT_CODE_ORPHANED
+    assert c1["start"] == "2014-01-01"
+    assert (root / "000_20100101_20150101" / "slurm-4242.out").read_text() == "srun: error: node lost\n"
+
+
+def test_model_failure_is_not_resumed_automatically(env, tmp_path):
+    db, root = env
+    _start_chunk0_interrupted(db, root)
+    with rt.connect(db) as conn:
+        rt.finish_chunk(conn, experiment_id=EXP, chunk_index=0, exit_code=1)
+    r = _run(db, path=_no_launcher(tmp_path))
+    assert "continuing from its snapshot" not in r.stdout
+    with rt.connect(db) as conn:
+        assert rt.get_chunk(conn, EXP, 0)["status"] == "failed"
+        assert rt.get_chunk(conn, EXP, 1) is None
+
+
+def test_inspection_error_redoes_the_chunk(env, monkeypatch, capsys):
+    import argparse
+
+    import chunk_runner
+
+    db, root = env
+    _start_chunk0_interrupted(db, root)
+    with rt.connect(db) as conn:
+        rt.finish_chunk(conn, experiment_id=EXP, chunk_index=0, exit_code=rt.EXIT_CODE_ORPHANED)
+
+    def boom(path):
+        raise MemoryError("restart too big")
+
+    monkeypatch.setattr(restart_snapshots, "inspect_restart", boom)
+    args = argparse.Namespace(experiment_id=EXP, dry_run=False)
+    with rt.connect(db) as conn:
+        last = rt.get_chunk(conn, EXP, 0)
+        assert chunk_runner._resume_from_snapshot(conn, args, dict(rt.get_experiment(conn, EXP)), "t", last) is None
+        assert rt.get_chunk(conn, EXP, 0) is None  # dropped: redone whole
+    assert "MemoryError: restart too big" in capsys.readouterr().out

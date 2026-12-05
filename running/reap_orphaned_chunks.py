@@ -72,8 +72,9 @@ def main() -> int:
 
     if reaped:
         print(f"{_ts()}: reaped {reaped} orphaned chunk(s) (out of {checked} checked). "
-              f"Investigate, then 'oceanicu-experiments rerun --experiment-id ... "
-              f"--from-current' to redo each.")
+              f"Resubmit each (submit-chunk) to continue it from its newest complete "
+              f"restart snapshot, or 'oceanicu-experiments rerun --experiment-id ... "
+              f"--from-current' to redo it whole.")
     else:
         print(f"{_ts()}: nothing to reap ({checked} running chunk(s) checked, all still "
               f"alive or inconclusive).")

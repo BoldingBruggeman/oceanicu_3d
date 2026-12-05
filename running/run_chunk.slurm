@@ -132,6 +132,7 @@ fi
 if [ $EXIT_CODE -ne 0 ]; then
     echo "$EXPERIMENT_ID: chunk failed (exit $EXIT_CODE) -- not resubmitting automatically."
     echo "Investigate, then either 'oceanicu_experiments.py rerun --experiment-id $EXPERIMENT_ID' to redo it,"
+    echo "'rerun --from-snapshot' to continue it from its newest complete restart snapshot,"
     echo "or resubmit this same script once fixed."
     exit $EXIT_CODE
 fi

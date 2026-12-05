@@ -720,6 +720,20 @@ the work up to the newest complete one instead:
 oceanicu-experiments --queue ~/hpc_commands/queue_<you>.yaml rerun --experiment-id ... --from-snapshot [--force]
 ```
 
+**Automatically, after maintenance, a node failure or `kill`:** a resubmit
+(`submit-chunk`) is enough, no rerun needed. When `chunk_runner.py` starts and
+finds the last chunk marked running with its SLURM job gone (or the job is
+this same one, requeued by SLURM), or the last chunk failed as
+`killed`/`orphaned`, it continues that chunk from its newest complete
+snapshot in the same way as `--from-snapshot` below. A chunk that failed
+on its own (a non-zero exit code of the model) is not resumed
+automatically: investigate it and rerun it explicitly.
+
+Each start's decisions go to `<experiment_root>/chunk_runner.log`, and the
+job's `slurm-<jobid>.out` is copied into its chunk directory (at the end of
+the chunk, or when the next start resumes an interrupted one).
+`push_experiment_logs.sh` syncs both to bb-server1 with the getm logs.
+
 - `--force` is needed while the experiment still shows `in_progress`, as
   after a kill that left the chunk marked `running`. It scancels the job
   first, as `kill` does.

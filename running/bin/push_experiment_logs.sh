@@ -32,6 +32,12 @@
 # but cheap, consistent insurance, same as pull_experiment_files.sh's own
 # use of it.
 #
+# chunk_runner.log (per experiment root: what chunk_runner decided -- resume,
+# redo, refuse -- at each start) and slurm-<jobid>.out (copied into the chunk
+# dir by chunk_runner at the chunk's end, or when the next start resumes an
+# interrupted one) are included too, per user, 2026-12-05: without them a
+# failure seen on the HPC left nothing to diagnose from bb-server1.
+#
 # *.attempt-<timestamp>/ directories (chunk_runner.py's own archived-
 # aside prior attempts at a chunk, see its chunk_dir.rename() -- one
 # gets created every time a chunk is retried) are excluded -- per user,
@@ -50,6 +56,8 @@ result=$(rsync -au -i --prune-empty-dirs \
     --exclude '*.attempt-*/' \
     --include 'getm*.log' \
     --include 'getm-dump.nc' \
+    --include 'chunk_runner.log' \
+    --include 'slurm-*.out' \
     --include '*/' --exclude '*' \
     "${OCEANICU_EXPERIMENT_ROOT_BASE%/}/" "${dest%/}/")
 
