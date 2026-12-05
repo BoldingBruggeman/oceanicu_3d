@@ -96,11 +96,32 @@ def _advance_date(start, kind: str, multiplier: int, is_first_chunk: bool = Fals
         last_day = start.replace(year=yy, month=mm, day=1).daysinmonth
         return start.replace(year=yy, month=mm, day=min(start.day, last_day))
     # annual: only the first chunk (is_first_chunk, start == initial_date)
-    # realigns to the next 1 January; later chunks keep whatever offset
-    # they inherited and advance by the full multiplier.
+    # realigns to the next 1 January; otherwise the full multiplier
+    # (_chunk_stop keeps tracked chunks on the experiment's grid).
     if is_first_chunk and (start.month != 1 or start.day != 1):
         return start.replace(year=start.year + 1, month=1, day=1)
     return start.replace(year=start.year + multiplier)
+
+
+def _chunk_stop(start, initial, kind: str, multiplier: int):
+    """Stop of the chunk starting at *start* of an experiment that began at *initial*.
+    Annual chunks end on the experiment's own grid: the first chunk's stop (the next
+    1 January, or initial + multiplier years when initial is a 1 January) plus whole
+    multiples of *multiplier* years -- so a chunk starting off the grid (continued from
+    a restart snapshot, see _resume_from_snapshot) runs only to the next grid date, and
+    the chunks after it are aligned again (e.g. 2066 -> 2070, not -> 2076)."""
+    if start == initial:
+        return _advance_date(start, kind, multiplier, is_first_chunk=True)
+    if kind != "annual":
+        return _advance_date(start, kind, multiplier)
+    anchor = _advance_date(initial, kind, multiplier, is_first_chunk=True)
+    if start < anchor:
+        return anchor
+    k = (start.year - anchor.year) // multiplier
+    stop = anchor.replace(year=anchor.year + k * multiplier)
+    while stop <= start:
+        stop = stop.replace(year=stop.year + multiplier)
+    return stop
 
 
 def _launch_prefix(launcher: str, np: int) -> list[str]:
@@ -343,8 +364,8 @@ def _main_tracked(args: argparse.Namespace) -> int:
             return 1
 
         # next_chunk_start returns initial_date only before any chunk ran.
-        is_first_chunk = start_str == experiment["initial_date"]
-        stop = _advance_date(start, experiment["chunk_kind"], experiment["chunk_multiplier"], is_first_chunk)
+        stop = _chunk_stop(start, _parse_date(experiment["initial_date"], calendar),
+                           experiment["chunk_kind"], experiment["chunk_multiplier"])
         if stop > stop_date:
             stop = stop_date
 

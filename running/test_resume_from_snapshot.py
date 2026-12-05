@@ -183,10 +183,10 @@ def test_chunk_runner_continues_from_last_complete_snapshot(env, tmp_path):
         exp = rt.get_experiment(conn, EXP)
         events = [h["event"] for h in rt.list_history(conn, EXP)]
     assert c0["status"] == "done" and c0["stop"] == "2013-01-01"
-    assert (c1["start"], c1["stop"]) == ("2013-01-01", "2018-01-01")
+    assert (c1["start"], c1["stop"]) == ("2013-01-01", "2015-01-01")  # back on the 5-year grid
     assert c1["load_restart"] == str(restart)
     assert c1["load_restart_time"] == "2013-01-01T00:00:00"
-    assert c1["chunk_dir"].endswith("001_20130101_20180101")
+    assert c1["chunk_dir"].endswith("001_20130101_20150101")
     assert exp["resume_from_snapshot"] == 0 and exp["next_load_restart_time"] is None
     assert "resumed_from_snapshot" in events
 
@@ -321,3 +321,16 @@ def test_inspection_error_redoes_the_chunk(env, monkeypatch, capsys):
         assert chunk_runner._resume_from_snapshot(conn, args, dict(rt.get_experiment(conn, EXP)), "t", last) is None
         assert rt.get_chunk(conn, EXP, 0) is None  # dropped: redone whole
     assert "MemoryError: restart too big" in capsys.readouterr().out
+
+
+def test_chunk_stop_keeps_the_grid():
+    import chunk_runner as cr
+
+    d = lambda y, m=1, day=1: cftime.datetime(y, m, day, calendar="standard")
+    assert cr._chunk_stop(d(2010), d(2010), "annual", 10) == d(2020)
+    assert cr._chunk_stop(d(2020), d(2010), "annual", 10) == d(2030)
+    assert cr._chunk_stop(d(2066), d(2010), "annual", 10) == d(2070)  # resumed from a snapshot
+    assert cr._chunk_stop(d(2076), d(2010), "annual", 10) == d(2080)  # after an unaligned chunk
+    assert cr._chunk_stop(d(2010, 6, 15), d(2010, 6, 15), "annual", 5) == d(2011)  # short first chunk
+    assert cr._chunk_stop(d(2013), d(2010, 6, 15), "annual", 5) == d(2016)
+    assert cr._chunk_stop(d(2011, 3), d(2011), "monthly", 2) == d(2011, 5)  # other kinds unchanged
