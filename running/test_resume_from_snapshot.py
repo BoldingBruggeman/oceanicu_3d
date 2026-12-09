@@ -334,3 +334,21 @@ def test_chunk_stop_keeps_the_grid():
     assert cr._chunk_stop(d(2010, 6, 15), d(2010, 6, 15), "annual", 5) == d(2011)  # short first chunk
     assert cr._chunk_stop(d(2013), d(2010, 6, 15), "annual", 5) == d(2016)
     assert cr._chunk_stop(d(2011, 3), d(2011), "monthly", 2) == d(2011, 5)  # other kinds unchanged
+
+
+def test_stale_chunk_folders_are_set_aside(env, tmp_path):
+    """Folders from an earlier run (not in the registry) move to superseded/ at the next
+    chunk start, so analysis tools that pick output by folder name don't read them."""
+    db, root = env
+    _start_chunk0_interrupted(db, root)
+    with rt.connect(db) as conn:
+        rt.finish_chunk(conn, experiment_id=EXP, chunk_index=0, exit_code=rt.EXIT_CODE_KILLED)
+    for old in ("001_20150101_20200101", "002_20200101_20250101"):
+        (root / old).mkdir()
+        (root / old / "nse_3d.nc").write_text("old run")
+    _run(db, path=_no_launcher(tmp_path))
+    assert (root / "000_20100101_20150101").is_dir()
+    assert (root / "001_20140101_20150101").is_dir()
+    assert not (root / "001_20150101_20200101").exists()
+    assert (root / "superseded" / "001_20150101_20200101" / "nse_3d.nc").read_text() == "old run"
+    assert (root / "superseded" / "002_20200101_20250101").is_dir()

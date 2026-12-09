@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -451,9 +452,14 @@ def _main_tracked(args: argparse.Namespace) -> int:
             print(f"{args.experiment_id}: chunk {chunk_index} was just claimed by another process "
                   f"-- backing off.", file=sys.stderr)
             return 1
+        registered = {Path(c["chunk_dir"]).name for c in rt.list_chunks(conn, args.experiment_id)}
 
     # From here on the chunk row exists: any failure must be recorded on it,
     # or it stays 'running' until the orphan reaper finds it days later.
+    try:
+        _set_aside_superseded(experiment_root, registered)
+    except Exception:
+        traceback.print_exc()  # tidying only: never stops the chunk
     try:
         _prepare_chunk_dir(chunk_dir, experiment_root)
         result = _run_one(**run_kwargs, dry_run=False)
@@ -532,6 +538,30 @@ def _resume_from_snapshot(conn, args: argparse.Namespace, experiment: dict, user
             snapshot_time=snapshot.iso, detail="; ".join(outputs), user=user,
         )
     return None
+
+
+_CHUNK_DIR_NAME = re.compile(r"^\d{3}_\d{8}_\d{8}$")
+SUPERSEDED_DIR = "superseded"
+
+
+def _set_aside_superseded(experiment_root: Path, registered: set) -> None:
+    """Move chunk folders the registry no longer lists (left behind by a rerun, or by an
+    earlier run with another chunk size) into <experiment_root>/superseded/. Analysis
+    tools pick run output by folder name (NNN_YYYYMMDD_YYYYMMDD) and cannot tell such a
+    folder from a current one; superseded/ keeps it without it being read as part of
+    the run. A rename on the same file system: nothing is copied or deleted."""
+    stale = [d for d in sorted(experiment_root.iterdir())
+             if d.is_dir() and _CHUNK_DIR_NAME.match(d.name) and d.name not in registered]
+    if not stale:
+        return
+    target = experiment_root / SUPERSEDED_DIR
+    target.mkdir(exist_ok=True)
+    for d in stale:
+        dest = target / d.name
+        if dest.exists():
+            dest = target / f"{d.name}.{datetime.now().strftime('%Y%m%dT%H%M%S')}"
+        print(f"{d.name}: not a chunk of this run in the registry -- moved to {SUPERSEDED_DIR}/{dest.name}")
+        d.rename(dest)
 
 
 def _prepare_chunk_dir(chunk_dir: Path, experiment_root: Path) -> None:
