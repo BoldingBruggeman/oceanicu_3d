@@ -112,6 +112,7 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 import yaml
 
@@ -756,6 +757,56 @@ def cmd_pull_code(args: argparse.Namespace) -> int:
         return 1
     if output:
         print(output)
+    if args.no_ocean_post:
+        return 0
+    return _pull_ocean_post()
+
+
+# The conda env ocean-post's analyses run in on the HPC (`conda run -n ocean-stack ...`).
+OCEAN_POST_ENV = "ocean-stack"
+
+
+def _ocean_post_checkout() -> tuple[Optional[Path], str]:
+    """The git checkout the installed ocean_post package comes from (an editable
+    install: ocean_post -> <checkout>/lib), found through this interpreter or, failing
+    that, `conda run -n OCEAN_POST_ENV`; (None, why) when there is none."""
+    probe = "import ocean_post, pathlib; print(pathlib.Path(ocean_post.__file__).resolve().parent)"
+    found = None
+    for cmd in ([sys.executable, "-c", probe], ["conda", "run", "-n", OCEAN_POST_ENV, "python", "-c", probe]):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        lines = r.stdout.strip().splitlines()
+        if r.returncode == 0 and lines:
+            found = Path(lines[-1])
+            break
+    if found is None:
+        return None, f"ocean_post is not importable here nor in conda env {OCEAN_POST_ENV!r}"
+    for d in (found, *found.parents):
+        if (d / ".git").exists():
+            return d, ""
+    return None, f"ocean_post at {found} is not in a git checkout (not an editable install)"
+
+
+def _pull_ocean_post() -> int:
+    """`git pull origin claude` in the ocean-post checkout, if there is one and it is on
+    branch claude -- another branch is left alone rather than merged into."""
+    checkout, why = _ocean_post_checkout()
+    if checkout is None:
+        print(f"ocean-post: not pulled -- {why}")
+        return 0
+    branch = subprocess.run(["git", "-C", str(checkout), "branch", "--show-current"],
+                            capture_output=True, text=True).stdout.strip()
+    if branch != "claude":
+        print(f"ocean-post: not pulled -- {checkout} is on branch {branch or '(detached)'!r}, not claude")
+        return 0
+    result = subprocess.run(["git", "-C", str(checkout), "pull", "origin", "claude"], capture_output=True, text=True)
+    output = (result.stdout + result.stderr).strip()
+    if result.returncode != 0:
+        print(f"ERROR: ocean-post git pull in {checkout} failed (rc={result.returncode}): {output}", file=sys.stderr)
+        return 1
+    print(f"ocean-post ({checkout}): {output}")
     return 0
 
 
@@ -1242,11 +1293,15 @@ def main() -> int:
 
     pc = sub.add_parser(
         "pull-code",
-        help="git pull the oceanicu_3d checkout this script itself lives in -- for queuing a "
+        help="git pull the oceanicu_3d checkout this script itself lives in, and ocean-post's -- for queuing a "
              "code update (e.g. a chunk_runner.py fix) via --queue when nobody's logged into "
              "the HPC directly. Never touches the registry -- --db/--dry-run don't apply.",
     )
     _add_common(pc); pc.set_defaults(func=cmd_pull_code)
+    pc.add_argument("--no-ocean-post", action="store_true",
+                    help="only oceanicu_3d. By default the ocean-post checkout behind the installed "
+                         "ocean_post package (this interpreter, else conda env ocean-stack) is pulled "
+                         "too, if it is on branch claude.")
 
     pa = sub.add_parser("pause"); _add_common(pa); pa.set_defaults(func=cmd_pause)
     g1 = pa.add_mutually_exclusive_group(required=True)
