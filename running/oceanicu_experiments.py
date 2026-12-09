@@ -759,40 +759,69 @@ def cmd_pull_code(args: argparse.Namespace) -> int:
         print(output)
     if args.no_ocean_post:
         return 0
-    return _pull_ocean_post()
+    return _pull_ocean_post(args.ocean_post_dir)
 
 
 # The conda env ocean-post's analyses run in on the HPC (`conda run -n ocean-stack ...`).
 OCEAN_POST_ENV = "ocean-stack"
+# This machine's ocean-post checkout, saved by `pull-code --ocean-post-dir` (gitignored).
+OCEAN_POST_DIR_FILE = Path(__file__).resolve().parent / "ocean_post_dir.local"
 
 
-def _ocean_post_checkout() -> tuple[Optional[Path], str]:
-    """The git checkout the installed ocean_post package comes from (an editable
-    install: ocean_post -> <checkout>/lib), found through this interpreter or, failing
-    that, `conda run -n OCEAN_POST_ENV`; (None, why) when there is none."""
+def _git_root(path: Path) -> Optional[Path]:
+    for d in (path, *path.parents):
+        if (d / ".git").exists():
+            return d
+    return None
+
+
+def _ocean_post_checkout(explicit: Optional[str] = None) -> tuple[Optional[Path], str]:
+    """This machine's ocean-post git checkout, or (None, why). In order: *explicit*
+    (`--ocean-post-dir`, then saved to OCEAN_POST_DIR_FILE for later pulls), the saved
+    path, $OCEANICU_OCEAN_POST_DIR, then the installed ocean_post package (an editable
+    install, ocean_post -> <checkout>/lib) through this interpreter or `conda run -n
+    OCEAN_POST_ENV` -- the queue's cron job may have no conda on its PATH."""
+    if explicit:
+        root = _git_root(Path(explicit).expanduser())
+        if root is None:
+            return None, f"--ocean-post-dir {explicit} is not in a git checkout"
+        OCEAN_POST_DIR_FILE.write_text(f"{root}\n")
+        return root, ""
+    for source, value in (("saved in " + OCEAN_POST_DIR_FILE.name,
+                           OCEAN_POST_DIR_FILE.read_text().strip() if OCEAN_POST_DIR_FILE.is_file() else ""),
+                          ("$OCEANICU_OCEAN_POST_DIR", os.environ.get("OCEANICU_OCEAN_POST_DIR", ""))):
+        if value:
+            root = _git_root(Path(value).expanduser())
+            if root is None:
+                return None, f"{value} ({source}) is not in a git checkout"
+            return root, ""
     probe = "import ocean_post, pathlib; print(pathlib.Path(ocean_post.__file__).resolve().parent)"
-    found = None
-    for cmd in ([sys.executable, "-c", probe], ["conda", "run", "-n", OCEAN_POST_ENV, "python", "-c", probe]):
+    tried = []
+    for label, cmd in (("this python", [sys.executable, "-c", probe]),
+                       (f"conda env {OCEAN_POST_ENV!r}", ["conda", "run", "-n", OCEAN_POST_ENV, "python", "-c", probe])):
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-        except (OSError, subprocess.TimeoutExpired):
+        except FileNotFoundError:
+            tried.append(f"{label}: {cmd[0]} not found on PATH")
+            continue
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            tried.append(f"{label}: {exc}")
             continue
         lines = r.stdout.strip().splitlines()
         if r.returncode == 0 and lines:
-            found = Path(lines[-1])
-            break
-    if found is None:
-        return None, f"ocean_post is not importable here nor in conda env {OCEAN_POST_ENV!r}"
-    for d in (found, *found.parents):
-        if (d / ".git").exists():
-            return d, ""
-    return None, f"ocean_post at {found} is not in a git checkout (not an editable install)"
+            root = _git_root(Path(lines[-1]))
+            if root is None:
+                return None, f"ocean_post at {lines[-1]} is not in a git checkout (not an editable install)"
+            return root, ""
+        tried.append(f"{label}: ocean_post not importable")
+    return None, ("no checkout found (" + "; ".join(tried) + ") -- queue `pull-code --ocean-post-dir "
+                  "<path>` once to set it")
 
 
-def _pull_ocean_post() -> int:
+def _pull_ocean_post(explicit: Optional[str] = None) -> int:
     """`git pull origin claude` in the ocean-post checkout, if there is one and it is on
     branch claude -- another branch is left alone rather than merged into."""
-    checkout, why = _ocean_post_checkout()
+    checkout, why = _ocean_post_checkout(explicit)
     if checkout is None:
         print(f"ocean-post: not pulled -- {why}")
         return 0
@@ -1302,6 +1331,9 @@ def main() -> int:
                     help="only oceanicu_3d. By default the ocean-post checkout behind the installed "
                          "ocean_post package (this interpreter, else conda env ocean-stack) is pulled "
                          "too, if it is on branch claude.")
+    pc.add_argument("--ocean-post-dir", default=None, metavar="PATH",
+                    help="this machine's ocean-post checkout; saved (running/ocean_post_dir.local) "
+                         "and used by later pulls without it")
 
     pa = sub.add_parser("pause"); _add_common(pa); pa.set_defaults(func=cmd_pause)
     g1 = pa.add_mutually_exclusive_group(required=True)

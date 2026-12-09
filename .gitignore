@@ -44,6 +44,9 @@ driver/dist/
 # secret by itself, just genuinely per-machine -- nothing to gain from
 # committing one machine's copy as if it were canonical.
 running/relay.env
+# running/ocean_post_dir.local -- this machine's ocean-post checkout, saved by
+# `pull-code --ocean-post-dir` (see oceanicu_experiments.py _ocean_post_checkout).
+running/ocean_post_dir.local
 
 # /experiments/ -- the real experiment tree some machines point
 # OCEANICU_EXPERIMENT_ROOT_BASE at directly under the repo checkout for

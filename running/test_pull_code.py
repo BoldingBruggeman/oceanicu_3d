@@ -37,7 +37,7 @@ def ocean_post(tmp_path):
 
 
 def test_pulls_ocean_post_on_claude(ocean_post, monkeypatch, capsys):
-    monkeypatch.setattr(oe, "_ocean_post_checkout", lambda: (ocean_post, ""))
+    monkeypatch.setattr(oe, "_ocean_post_checkout", lambda *a: (ocean_post, ""))
     assert oe._pull_ocean_post() == 0
     assert (ocean_post / "a.txt").read_text() == "2"
     assert f"ocean-post ({ocean_post})" in capsys.readouterr().out
@@ -45,14 +45,14 @@ def test_pulls_ocean_post_on_claude(ocean_post, monkeypatch, capsys):
 
 def test_other_branch_is_left_alone(ocean_post, monkeypatch, capsys):
     _git("switch", "-qc", "mbw-rename", cwd=ocean_post)
-    monkeypatch.setattr(oe, "_ocean_post_checkout", lambda: (ocean_post, ""))
+    monkeypatch.setattr(oe, "_ocean_post_checkout", lambda *a: (ocean_post, ""))
     assert oe._pull_ocean_post() == 0
     assert (ocean_post / "a.txt").read_text() == "1"
     assert "on branch 'mbw-rename', not claude" in capsys.readouterr().out
 
 
 def test_no_checkout_found_is_reported_not_failed(monkeypatch, capsys):
-    monkeypatch.setattr(oe, "_ocean_post_checkout", lambda: (None, "ocean_post is not importable"))
+    monkeypatch.setattr(oe, "_ocean_post_checkout", lambda *a: (None, "ocean_post is not importable"))
     assert oe._pull_ocean_post() == 0
     assert "ocean-post: not pulled -- ocean_post is not importable" in capsys.readouterr().out
 
@@ -63,5 +63,37 @@ def test_finds_editable_checkout(tmp_path, monkeypatch):
 
     class R:
         returncode, stdout = 0, f"{tmp_path / 'op' / 'lib'}\n"
+    monkeypatch.setattr(oe, "OCEAN_POST_DIR_FILE", tmp_path / "none.local")
+    monkeypatch.delenv("OCEANICU_OCEAN_POST_DIR", raising=False)
     monkeypatch.setattr(oe.subprocess, "run", lambda *a, **k: R())
     assert oe._ocean_post_checkout() == (tmp_path / "op", "")
+
+
+def test_explicit_dir_is_saved_and_reused(tmp_path, monkeypatch):
+    (tmp_path / "op" / ".git").mkdir(parents=True)
+    (tmp_path / "op" / "lib").mkdir()
+    saved = tmp_path / "ocean_post_dir.local"
+    monkeypatch.setattr(oe, "OCEAN_POST_DIR_FILE", saved)
+    assert oe._ocean_post_checkout(str(tmp_path / "op" / "lib")) == (tmp_path / "op", "")
+    assert saved.read_text().strip() == str(tmp_path / "op")
+
+    def no_probe(*a, **k):
+        raise AssertionError("must not probe when a path is saved")
+    monkeypatch.setattr(oe.subprocess, "run", no_probe)
+    assert oe._ocean_post_checkout() == (tmp_path / "op", "")
+
+
+def test_no_conda_on_path_is_named(tmp_path, monkeypatch):
+    monkeypatch.setattr(oe, "OCEAN_POST_DIR_FILE", tmp_path / "none.local")
+    monkeypatch.delenv("OCEANICU_OCEAN_POST_DIR", raising=False)
+
+    def run(cmd, **k):
+        if cmd[0] == "conda":
+            raise FileNotFoundError(cmd[0])
+
+        class R:
+            returncode, stdout = 1, ""
+        return R()
+    monkeypatch.setattr(oe.subprocess, "run", run)
+    root, why = oe._ocean_post_checkout()
+    assert root is None and "conda not found on PATH" in why and "--ocean-post-dir" in why
