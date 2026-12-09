@@ -97,3 +97,12 @@ def test_no_conda_on_path_is_named(tmp_path, monkeypatch):
     monkeypatch.setattr(oe.subprocess, "run", run)
     root, why = oe._ocean_post_checkout()
     assert root is None and "conda not found on PATH" in why and "--ocean-post-dir" in why
+
+
+def test_local_commit_fails_instead_of_merging(ocean_post, monkeypatch, capsys):
+    (ocean_post / "b.txt").write_text("local")
+    _git("add", "b.txt", cwd=ocean_post); _git("commit", "-qm", "local", cwd=ocean_post)
+    monkeypatch.setattr(oe, "_ocean_post_checkout", lambda *a: (ocean_post, ""))
+    assert oe._pull_ocean_post() == 1
+    assert (ocean_post / "a.txt").read_text() == "1"
+    assert "ocean-post git pull" in capsys.readouterr().err

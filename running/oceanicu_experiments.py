@@ -819,8 +819,10 @@ def _ocean_post_checkout(explicit: Optional[str] = None) -> tuple[Optional[Path]
 
 
 def _pull_ocean_post(explicit: Optional[str] = None) -> int:
-    """`git pull origin claude` in the ocean-post checkout, if there is one and it is on
-    branch claude -- another branch is left alone rather than merged into."""
+    """`git pull --ff-only origin claude` in the ocean-post checkout, if there is one and
+    it is on branch claude -- another branch is left alone rather than merged into. It is
+    the production copy analyses run from: --ff-only never makes a merge commit there,
+    a local commit or a conflicting edit fails the pull and is reported instead."""
     checkout, why = _ocean_post_checkout(explicit)
     if checkout is None:
         print(f"ocean-post: not pulled -- {why}")
@@ -830,7 +832,8 @@ def _pull_ocean_post(explicit: Optional[str] = None) -> int:
     if branch != "claude":
         print(f"ocean-post: not pulled -- {checkout} is on branch {branch or '(detached)'!r}, not claude")
         return 0
-    result = subprocess.run(["git", "-C", str(checkout), "pull", "origin", "claude"], capture_output=True, text=True)
+    result = subprocess.run(["git", "-C", str(checkout), "pull", "--ff-only", "origin", "claude"],
+                            capture_output=True, text=True)
     output = (result.stdout + result.stderr).strip()
     if result.returncode != 0:
         print(f"ERROR: ocean-post git pull in {checkout} failed (rc={result.returncode}): {output}", file=sys.stderr)
@@ -1330,7 +1333,7 @@ def main() -> int:
     pc.add_argument("--no-ocean-post", action="store_true",
                     help="only oceanicu_3d. By default the ocean-post checkout behind the installed "
                          "ocean_post package (this interpreter, else conda env ocean-stack) is pulled "
-                         "too, if it is on branch claude.")
+                         "too (--ff-only), if it is on branch claude.")
     pc.add_argument("--ocean-post-dir", default=None, metavar="PATH",
                     help="this machine's ocean-post checkout; saved (running/ocean_post_dir.local) "
                          "and used by later pulls without it")
