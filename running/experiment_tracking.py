@@ -83,12 +83,15 @@ def describe_exit_code(exit_code: Optional[int]) -> str:
     return f"{exit_code} ({label})" if label and exit_code != 0 else str(exit_code)
 
 # list_experiments' --sort keys -> ORDER BY (an allow-list, never raw SQL).
-LIST_SORT_KEYS = ("priority", "status", "updated_at", "experiment_id")
+# "upcoming": only the experiments a finishing job chain would pick up next, in pick-up
+# order (see _UPCOMING_WHERE / next_experiment_to_start).
+LIST_SORT_KEYS = ("updated_at", "upcoming", "priority", "status", "experiment_id")
 _SORT_ORDER_BY = {
     "priority": "priority DESC, experiment_id",
     "status": "status, experiment_id",
     "updated_at": "updated_at DESC, experiment_id",
     "experiment_id": "experiment_id",
+    "upcoming": "priority DESC, experiment_id",
 }
 
 _SCHEMA = """
@@ -630,11 +633,13 @@ def list_experiments(
     if sort is not None and sort not in _SORT_ORDER_BY:
         raise ValueError(f"unknown sort key {sort!r}, must be one of {LIST_SORT_KEYS}")
     order_by = _SORT_ORDER_BY[sort or "priority"]
+    where, params = [], []
     if status:
-        return conn.execute(
-            f"SELECT * FROM experiments WHERE status = ? ORDER BY {order_by}", (status,)
-        ).fetchall()
-    return conn.execute(f"SELECT * FROM experiments ORDER BY {order_by}").fetchall()
+        where.append("status = ?"); params.append(status)
+    if sort == "upcoming":
+        where.append(_UPCOMING_WHERE); params.append(EXIT_CODE_ORPHANED)
+    sql = "SELECT * FROM experiments e" + (" WHERE " + " AND ".join(where) if where else "")
+    return conn.execute(f"{sql} ORDER BY {order_by}", params).fetchall()
 
 
 def _set_experiment_field(
@@ -891,6 +896,15 @@ def is_paused(conn, experiment_id: str, experiment_root: Optional[str] = None) -
     return False
 
 
+# Experiments (table alias e) a finishing job chain may pick up next; one parameter,
+# EXIT_CODE_ORPHANED. Shared by _not_started_candidates and `list --sort upcoming`.
+_UPCOMING_WHERE = (
+    "e.control = 'run' AND (e.status = 'not_started' OR (e.status = 'failed' AND ("
+    "e.resume_from_snapshot = 1 OR (SELECT c.exit_code FROM chunks c "
+    "WHERE c.experiment_id = e.experiment_id ORDER BY c.chunk_index DESC LIMIT 1) = ?)))"
+)
+
+
 def _not_started_candidates(conn: sqlite3.Connection) -> list:
     """experiment_id + experiment_root for every control='run' experiment a finishing job
     chain may pick up next, priority order (higher first, experiment_id as tiebreak) --
@@ -903,10 +917,7 @@ def _not_started_candidates(conn: sqlite3.Connection) -> list:
       (EXIT_CODE_ORPHANED: HPC maintenance, node failure). A plain `kill` (EXIT_CODE_KILLED
       without the flag) is a deliberate stop and is left alone, as is a model failure."""
     rows = conn.execute(
-        "SELECT e.experiment_id, e.experiment_root FROM experiments e "
-        "WHERE e.control = 'run' AND (e.status = 'not_started' OR (e.status = 'failed' AND ("
-        "  e.resume_from_snapshot = 1 OR (SELECT c.exit_code FROM chunks c "
-        "    WHERE c.experiment_id = e.experiment_id ORDER BY c.chunk_index DESC LIMIT 1) = ?))) "
+        f"SELECT e.experiment_id, e.experiment_root FROM experiments e WHERE {_UPCOMING_WHERE} "
         "ORDER BY e.priority DESC, e.experiment_id",
         (EXIT_CODE_ORPHANED,),
     ).fetchall()

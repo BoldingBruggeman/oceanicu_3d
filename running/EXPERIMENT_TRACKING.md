@@ -423,7 +423,14 @@ oceanicu-experiments set-priority --experiment-id NSe/CMIP6/CNRM-ESM2-1/ssp126/r
 ```
 
 It only affects which waiting experiment gets picked up next -- it has no
-effect on an experiment that's already running.
+effect on an experiment that's already running. To see the waiting experiments
+in pick-up order (a PAUSE file in an experiment_root is not checked there):
+
+```bash
+oceanicu-experiments list --sort upcoming
+```
+
+Plain `list` sorts by `updated_at`, newest first.
 
 ## Check status
 

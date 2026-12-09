@@ -82,3 +82,19 @@ def test_orphaned_then_later_chunk_done_is_not_picked(conn, tmp_path):
     _chunk(conn, "B/recovered", exit_code=0, index=1)
     assert rt.get_experiment(conn, "B/recovered")["status"] == "in_progress"
     assert rt.next_experiment_to_start(conn) is None
+
+
+def test_list_sort_upcoming_is_the_pick_up_order(conn, tmp_path):
+    _add(conn, tmp_path, "A/new", priority=10)
+    _add(conn, tmp_path, "B/interrupted", priority=80)
+    _chunk(conn, "B/interrupted")
+    rt.rerun_from(conn, "B/interrupted", force=True, from_snapshot=True, cancel_jobs=False)
+    _add(conn, tmp_path, "C/killed", priority=99)
+    _chunk(conn, "C/killed", exit_code=rt.EXIT_CODE_KILLED)
+    _add(conn, tmp_path, "D/paused", priority=99)
+    rt.set_control(conn, "D/paused", "paused")
+    _add(conn, tmp_path, "E/running", priority=99)
+    _chunk(conn, "E/running")
+    assert [r["experiment_id"] for r in rt.list_experiments(conn, sort="upcoming")] == ["B/interrupted", "A/new"]
+    assert [r["experiment_id"] for r in rt.list_experiments(conn, sort="upcoming", status="failed")] == ["B/interrupted"]
+    assert rt.next_experiment_to_start(conn) == "B/interrupted"

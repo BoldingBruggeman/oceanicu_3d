@@ -29,7 +29,7 @@ mirror itself may be a little behind the HPC):
 
     OCEANICU_EXPERIMENT_DB=ssh://oceanicu-relay/data/OceanICU/oceanicu_3d/experiments/submission_registry.sqlite
 
-    oceanicu_experiments.py list   [--status in_progress] [--like MPI-ESM1-2-HR] [--sort updated_at]
+    oceanicu_experiments.py list   [--status in_progress] [--like MPI-ESM1-2-HR] [--sort upcoming]
     oceanicu_experiments.py show   --experiment-id ...              # experiment + full chunk history
 
 Every WRITE command below also works without --queue, but only if you
@@ -1220,8 +1220,11 @@ def main() -> int:
     l = sub.add_parser("list"); _add_common(l); l.set_defaults(func=cmd_list)
     l.add_argument("--status", default=None, choices=list(rt.EXPERIMENT_STATUSES))
     l.add_argument("--like", default=None, help="substring filter on experiment_id")
-    l.add_argument("--sort", default=None, choices=list(rt.LIST_SORT_KEYS),
-                    help="default: priority (desc), experiment_id")
+    l.add_argument("--sort", default="updated_at", choices=list(rt.LIST_SORT_KEYS),
+                    help="default: updated_at (newest first). upcoming: only the experiments a "
+                         "finishing job chain would pick up next (not_started, or interrupted and "
+                         "waiting to continue from a snapshot; control=run), in pick-up order -- "
+                         "a PAUSE file in an experiment_root is not checked here")
 
     s = sub.add_parser("show"); _add_common(s); s.set_defaults(func=cmd_show)
     s.add_argument("--experiment-id", required=True)
