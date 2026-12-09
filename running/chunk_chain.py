@@ -131,7 +131,8 @@ def chain(experiment_id: str, db: Optional[str], *, rt=None, run_chunk=run_chunk
                     print(f"chunk_chain: {current}: reached stop_date (status={status}).")
                     next_id = rt.next_experiment_to_start(conn)
                     if not next_id:
-                        print("No queued (not_started, unpaused) experiment waiting -- "
+                        print("No queued experiment waiting (not_started, or interrupted and waiting to "
+                              "continue from a snapshot; unpaused) -- "
                               "nothing to pick up. Stopping.")
                         return 0
                     print(f"chunk_chain: picking up next queued experiment: {next_id}")

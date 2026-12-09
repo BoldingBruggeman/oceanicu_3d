@@ -145,7 +145,7 @@ def main() -> int:
             with rt.connect(args.db) as conn:
                 next_id = rt.next_experiment_to_start(conn)
             if next_id is None:
-                print("No queued (not_started, unpaused) experiment waiting -- nothing to pick up. "
+                print("No queued experiment waiting (not_started, or interrupted; unpaused) -- nothing to pick up. "
                       "Stopping.")
                 return 0
             print(f"Picking up next queued experiment: {next_id}")

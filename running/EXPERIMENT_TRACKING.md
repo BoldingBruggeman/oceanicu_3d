@@ -402,8 +402,12 @@ never kills a chunk that's actually running.
 
 Once an experiment reaches its `stop_date` cleanly (`complete` or
 `complete_with_warnings`), its job chain doesn't just stop -- it looks up
-the highest-priority `not_started`, unpaused experiment in the registry and
-`sbatch`s *that* one next, same mechanism as chunk-to-chunk. So in
+the highest-priority unpaused experiment waiting to run and `sbatch`s *that*
+one next, same mechanism as chunk-to-chunk. Waiting means `not_started`, or
+interrupted and waiting to be continued from a restart snapshot: flagged by
+`rerun --from-snapshot` (e.g. `--force` to stop a running chunk now and continue
+it later), or orphaned by HPC maintenance or a node failure. A plain `kill` and
+a model failure are deliberate stops and are not picked up. So in
 practice you only need to manually `sbatch` once (or once per experiment you
 want started concurrently); everything after that is picked up
 automatically as allocations free up. An experiment that **fails** does *not*
@@ -418,8 +422,8 @@ that's already going:
 oceanicu-experiments set-priority --experiment-id NSe/CMIP6/CNRM-ESM2-1/ssp126/run01 --priority 10
 ```
 
-It only affects which `not_started` experiment gets picked up next -- it has no
-effect on an experiment that's already `in_progress`.
+It only affects which waiting experiment gets picked up next -- it has no
+effect on an experiment that's already running.
 
 ## Check status
 

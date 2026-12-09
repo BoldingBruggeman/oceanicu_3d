@@ -154,7 +154,7 @@ with rt.connect() as conn:
     print(r if r else '')
 ")
     if [ -z "$NEXT_EXPERIMENT_ID" ]; then
-        echo "No queued (not_started, unpaused) experiment waiting -- nothing to pick up. Stopping."
+        echo "No queued experiment waiting (not_started, or interrupted and waiting to continue from a snapshot; unpaused) -- nothing to pick up. Stopping."
         exit 0
     fi
     echo "Picking up next queued experiment: $NEXT_EXPERIMENT_ID"

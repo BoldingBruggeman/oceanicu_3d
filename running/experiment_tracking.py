@@ -892,20 +892,33 @@ def is_paused(conn, experiment_id: str, experiment_root: Optional[str] = None) -
 
 
 def _not_started_candidates(conn: sqlite3.Connection) -> list:
-    """experiment_id + experiment_root for every not_started, control='run' experiment,
-    priority order -- the DB half of next_experiment_to_start; the
-    per-candidate PAUSE-file check follows, one candidate at a time."""
+    """experiment_id + experiment_root for every control='run' experiment a finishing job
+    chain may pick up next, priority order (higher first, experiment_id as tiebreak) --
+    the DB half of next_experiment_to_start; the per-candidate PAUSE-file check follows,
+    one candidate at a time. Two kinds, ranked together by priority:
+
+    - not_started;
+    - failed because its last chunk was interrupted from outside and is waiting to be
+      continued from a restart snapshot: flagged by `rerun --from-snapshot`, or orphaned
+      (EXIT_CODE_ORPHANED: HPC maintenance, node failure). A plain `kill` (EXIT_CODE_KILLED
+      without the flag) is a deliberate stop and is left alone, as is a model failure."""
     rows = conn.execute(
-        "SELECT experiment_id, experiment_root FROM experiments WHERE status = 'not_started' AND control = 'run' "
-        "ORDER BY priority DESC, experiment_id"
+        "SELECT e.experiment_id, e.experiment_root FROM experiments e "
+        "WHERE e.control = 'run' AND (e.status = 'not_started' OR (e.status = 'failed' AND ("
+        "  e.resume_from_snapshot = 1 OR (SELECT c.exit_code FROM chunks c "
+        "    WHERE c.experiment_id = e.experiment_id ORDER BY c.chunk_index DESC LIMIT 1) = ?))) "
+        "ORDER BY e.priority DESC, e.experiment_id",
+        (EXIT_CODE_ORPHANED,),
     ).fetchall()
     return [dict(r) for r in rows]
 
 
 def next_experiment_to_start(conn) -> Optional[str]:
-    """Highest-priority experiment_id that hasn't started yet and isn't paused --
-    what a run_chunk.slurm job chain should pick up next once its current
-    experiment reaches stop_date. None if the queue is empty. Always called by
+    """Highest-priority experiment_id to pick up next and not paused -- what a
+    run_chunk.slurm job chain starts once its current experiment reaches stop_date:
+    one not started yet, or one whose last chunk was interrupted and waits to be
+    continued from a restart snapshot (see _not_started_candidates). None if there is
+    none. Always called by
     whichever machine is about to actually pick up the next experiment (the
     production machine), so per-candidate PAUSE-file checks (via
     is_paused, see there) correctly use ITS OWN filesystem view of each
