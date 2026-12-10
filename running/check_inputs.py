@@ -383,13 +383,16 @@ def _list_fabm_files(config: dict, start: str, stop: str, fabm_yaml_path: Option
     # disk) with no scenario/future extension at all, unlike CO2/N2O/
     # N-deposition above -- a genuine gap worth surfacing for any run
     # reaching past 2023, not just a missing-file check.
+    yaml_text = None
     if fabm_yaml_path:
         try:
             yaml_text = Path(_resolve_data_path(
                 _resolve_fabm_yaml(fabm_yaml_path, fabm_folder))).read_text()
         except OSError:
-            yaml_text = ""
-        if re.search(r"model:\s*mizer/", yaml_text):
+            yaml_text = None
+    has_mizer = bool(yaml_text and re.search(r"model:\s*mizer/", yaml_text))
+    if fabm_yaml_path:
+        if has_mizer:
             pattern = str(fabm_folder / "fish/fishing_effort_????_AMM7.nc")
             matches = _expand_year_glob(pattern, None, None)
             years = sorted(
@@ -418,8 +421,16 @@ def _list_fabm_files(config: dict, start: str, stop: str, fabm_yaml_path: Option
     if not fresh_start:
         pass  # a continuation chunk loads its state from the pygetm restart
     elif fabm_cfg.get("restart_file"):
-        _add("fabm dependency", "FABM restart IC", _resolve_data_path(fabm_cfg["restart_file"]), None,
-             expect_time=False)
+        # hydrography.py fills {fabm} from the loaded fabm.yaml: "ersem_mizer"
+        # with a mizer/ model, else "ersem".
+        restart_file = fabm_cfg["restart_file"]
+        if "{fabm}" in restart_file and yaml_text is None:
+            checks.append(InputCheck("fabm dependency", "FABM restart IC", restart_file, False,
+                                     "{fabm} needs the fabm.yaml, which could not be read"))
+        else:
+            restart_file = restart_file.replace("{fabm}", "ersem_mizer" if has_mizer else "ersem")
+            _add("fabm dependency", "FABM restart IC", _resolve_data_path(restart_file), None,
+                 expect_time=False)
     elif boundaries_fabm_cfg.get("source") in ("WOA", "CMEMS"):
         is_cmems = boundaries_fabm_cfg["source"] == "CMEMS"
         ic_folder = Path(_resolve_data_path(

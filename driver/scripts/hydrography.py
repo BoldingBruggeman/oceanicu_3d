@@ -18,7 +18,8 @@ def set_hydrography_ic(sim, domain, config: dict) -> None:
     flag, which would cycle all year). Optional convert_ts converts to CT/SA.
     Land points are set to FILL_VALUE (the source files are global).
 
-    FABM tracers: from fabm.ERSEM.restart_file (conservative vertical remap),
+    FABM tracers: from fabm.ERSEM.restart_file (conservative vertical remap;
+    a {fabm} in it becomes "ersem" or "ersem_mizer" after the loaded fabm.yaml),
     else from boundaries.fabm's WOA/CMEMS files. `folder` values may be
     ${VAR} references, expanded with resolve_data_path.
     """
@@ -304,11 +305,38 @@ def set_hydrography_ic(sim, domain, config: dict) -> None:
         )
         sim.logger.info(msg)
 
+    def _fabm_restart_tag(sim) -> str:
+        """{fabm} in fabm.ERSEM.restart_file: "ersem_mizer" if the fabm.yaml
+        this run loaded (sim.fabm.path, cwd-relative or a dict) has a
+        mizer/ model, else "ersem"."""
+        from collections.abc import Mapping
+
+        import yaml
+
+        fabm_yaml = sim.fabm.path
+        if not isinstance(fabm_yaml, Mapping):
+            with open(fabm_yaml) as f:
+                fabm_yaml = yaml.safe_load(f) or {}
+        instances = (fabm_yaml.get("instances") or {}).values()
+        if any(str(inst.get("model", "")).startswith("mizer/") for inst in instances):
+            return "ersem_mizer"
+        return "ersem"
+
     if sim.fabm:
         fabm_cfg = config.get("fabm") or {}
         restart_file = fabm_cfg.get("restart_file")
         if restart_file:
-            _seed_fabm_state_from_restart(sim, resolve_data_path(restart_file))
+            # e.g. ${FABM_RESTART_FOLDER}/restart_{fabm}.nc: restart_ersem.nc
+            # without Mizer, restart_ersem_mizer.nc with it.
+            if "{fabm}" in restart_file:
+                restart_file = restart_file.replace("{fabm}", _fabm_restart_tag(sim))
+            restart_path = resolve_data_path(restart_file)
+            if not Path(restart_path).is_file():
+                raise RuntimeError(
+                    f"fabm.ERSEM.restart_file {restart_path} does not exist -- refusing to "
+                    f"start FABM from its fabm.yaml initial_value instead."
+                )
+            _seed_fabm_state_from_restart(sim, restart_path)
         else:
             # --- FABM tracer IC from boundaries.fabm's source (not
             # hydrography's), when there is no restart_file. A spin-up can

@@ -27,7 +27,8 @@ SHARED_LITERALS = {
     "rivers.py": ["${RIVER_FOLDER}", '"RIVER_FILE"', "EMORID_1993_2024_conc_nemo_TALK_DIC.nc",
                   "EMORID_nutrient_climatology_monthly_", "nutrient_climatology", "_daily.nc"],
     "hydrography.py": ["woa_s.nc", "woa_t.nc", "so_2025_monthly_ic.nc", "thetao_2025_monthly_ic.nc",
-                       '"so_ff"', '"thetao_ff"', "ic_folder", "ic_file", "ic_variable", "restart_file"],
+                       '"so_ff"', '"thetao_ff"', "ic_folder", "ic_file", "ic_variable", "restart_file",
+                       "{fabm}", '"ersem_mizer"', '"ersem"', "mizer/"],
 }
 
 
@@ -83,6 +84,32 @@ def test_fabm_tracer_ic_keys(roots):
     config["fabm"]["restart_file"] = "${BFC}/restart_ersem.nc"
     ic = [c for c in ci._list_fabm_files(config, "2015-02-01", "2016-01-01", None) if "IC" in c.description]
     assert [c.description for c in ic] == ["FABM restart IC"]
+
+
+@pytest.mark.parametrize("model, expected", [("ersem/pelagic_base", "restart_ersem.nc"),
+                                              ("mizer/multi_element_demersal_pelagic_population",
+                                               "restart_ersem_mizer.nc")])
+def test_fabm_restart_file_follows_mizer(roots, model, expected):
+    fabm_yaml = roots / "FABM_FOLDER" / "fabm_x.yaml"
+    fabm_yaml.write_text(f"instances:\n  a:\n    model: {model}\n")
+    config = {"fabm": {"source": "ERSEM", "folder": "${FABM_FOLDER}", "ghg_scenario": "ssp245",
+                       "restart_file": "${BFC}/restart_{fabm}.nc"}}
+    ic = [c for c in ci._list_fabm_files(config, "2015-02-01", "2016-01-01", "fabm_x.yaml")
+          if c.description == "FABM restart IC"]
+    assert [Path(c.path).name for c in ic] == [expected]
+    assert not ic[0].ok  # not on disk
+    (roots / "BFC" / expected).write_bytes(b"")
+    ic = [c for c in ci._list_fabm_files(config, "2015-02-01", "2016-01-01", "fabm_x.yaml")
+          if c.description == "FABM restart IC"]
+    assert Path(ic[0].path).name == expected
+
+
+def test_fabm_restart_placeholder_without_yaml_fails(roots):
+    config = {"fabm": {"source": "ERSEM", "folder": "${FABM_FOLDER}", "ghg_scenario": "ssp245",
+                       "restart_file": "${BFC}/restart_{fabm}.nc"}}
+    ic = [c for c in ci._list_fabm_files(config, "2015-02-01", "2016-01-01", None)
+          if c.description == "FABM restart IC"]
+    assert len(ic) == 1 and not ic[0].ok
 
 
 def test_rivers_cmip6_lists_record_projection_and_climatology(roots):

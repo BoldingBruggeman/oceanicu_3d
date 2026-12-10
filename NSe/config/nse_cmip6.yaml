@@ -858,4 +858,4 @@ fabm:
     folder: ${FABM_ERSEM_FOLDER}
     file: fabm_ersem.yaml
     data_script: ${SCRIPT_FOLDER}/fabm.py:configure_fabm
-    restart_file: ${FABM_RESTART_FOLDER}/restart_ersem.nc
+    restart_file: ${FABM_RESTART_FOLDER}/restart_{fabm}.nc
