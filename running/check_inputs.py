@@ -289,7 +289,7 @@ def _resolve_fabm_yaml(fabm_yaml_path: str, fabm_folder: Path) -> str:
 
 
 def _list_fabm_files(config: dict, start: str, stop: str, fabm_yaml_path: Optional[str],
-                     fresh_start: bool = True) -> list:
+                     fresh_start: bool = True, experiment_dir: Optional[Path] = None) -> list:
     """Mirrors driver/scripts/fabm.py's configure_fabm -- the FABM
     *dependency* files (gelbstoff, atmospheric CO2/N2O, N-deposition,
     fish/fishing-pressure), plus boundaries.fabm's own WOA/CMEMS tracer
@@ -383,16 +383,38 @@ def _list_fabm_files(config: dict, start: str, stop: str, fabm_yaml_path: Option
     # disk) with no scenario/future extension at all, unlike CO2/N2O/
     # N-deposition above -- a genuine gap worth surfacing for any run
     # reaching past 2023, not just a missing-file check.
+    # A bare file name is read from the chunk folder at run time, where
+    # chunk_runner copies the experiment folder's fabm*.yaml -- so look in
+    # experiment_dir first, then fabm.folder.
     yaml_text = None
     if fabm_yaml_path:
-        try:
-            yaml_text = Path(_resolve_data_path(
-                _resolve_fabm_yaml(fabm_yaml_path, fabm_folder))).read_text()
-        except OSError:
-            yaml_text = None
+        candidates = []
+        if experiment_dir is not None and not Path(fabm_yaml_path).is_absolute() and "$" not in fabm_yaml_path:
+            candidates.append(Path(experiment_dir) / fabm_yaml_path)
+        candidates.append(Path(_resolve_data_path(_resolve_fabm_yaml(fabm_yaml_path, fabm_folder))))
+        for candidate in candidates:
+            try:
+                yaml_text = candidate.read_text()
+                break
+            except OSError:
+                continue
     has_mizer = bool(yaml_text and re.search(r"model:\s*mizer/", yaml_text))
+    # fish/fishing_pressure is a dependency only with spatial_fishing on
+    # (fabm_mizer_nofishing.yaml has it commented out).
+    needs_fishing = False
+    if has_mizer:
+        import yaml
+        try:
+            instances = (yaml.safe_load(yaml_text) or {}).get("instances") or {}
+        except yaml.YAMLError:
+            instances = {}
+        needs_fishing = any(
+            str(inst.get("model", "")).startswith("mizer/")
+            and (inst.get("parameters") or {}).get("spatial_fishing")
+            for inst in instances.values()
+        )
     if fabm_yaml_path:
-        if has_mizer:
+        if needs_fishing:
             pattern = str(fabm_folder / "fish/fishing_effort_????_AMM7.nc")
             matches = _expand_year_glob(pattern, None, None)
             years = sorted(
@@ -821,7 +843,7 @@ def check_generated_script(
     fabm_yaml_for_mizer_check = fabm or (config.get("fabm") or {}).get("file")
     try:
         inputs.extend(_list_fabm_files(config, start, stop, fabm_yaml_for_mizer_check,
-                                       fresh_start=load_restart is None))
+                                       fresh_start=load_restart is None, experiment_dir=script.parent))
     except (RuntimeError, ValueError, KeyError) as exc:
         inputs.append(InputCheck("fabm dependency", "fabm.folder", "(unresolved)", False, str(exc)))
 

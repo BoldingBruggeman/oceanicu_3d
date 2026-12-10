@@ -104,6 +104,29 @@ def test_fabm_restart_file_follows_mizer(roots, model, expected):
     assert Path(ic[0].path).name == expected
 
 
+def test_fabm_restart_reads_yaml_from_experiment_dir(roots):
+    """The run reads a bare fabm.yaml name from its chunk folder (copied from
+    the experiment folder), not from fabm.folder."""
+    exp = roots / "exp"
+    exp.mkdir()
+    (exp / "fabm_x.yaml").write_text("instances:\n  fish:\n    model: mizer/multi_element_demersal_pelagic_population\n")
+    config = {"fabm": {"source": "ERSEM", "folder": "${FABM_FOLDER}", "ghg_scenario": "ssp245",
+                       "restart_file": "${BFC}/restart_{fabm}.nc"}}
+    ic = [c for c in ci._list_fabm_files(config, "2015-02-01", "2016-01-01", "fabm_x.yaml", experiment_dir=exp)
+          if c.description == "FABM restart IC"]
+    assert [Path(c.path).name for c in ic] == ["restart_ersem_mizer.nc"]
+
+
+@pytest.mark.parametrize("spatial_fishing, expected", [("true", True), ("false", False), (None, False)])
+def test_fishing_effort_only_with_spatial_fishing(roots, spatial_fishing, expected):
+    params = f"\n    parameters:\n      spatial_fishing: {spatial_fishing}" if spatial_fishing else ""
+    (roots / "FABM_FOLDER" / "fabm_x.yaml").write_text(
+        f"instances:\n  fish:\n    model: mizer/multi_element_demersal_pelagic_population{params}\n")
+    config = {"fabm": {"source": "ERSEM", "folder": "${FABM_FOLDER}", "ghg_scenario": "ssp245"}}
+    checks = ci._list_fabm_files(config, "2015-02-01", "2016-01-01", "fabm_x.yaml")
+    assert any("fishing_pressure" in c.description for c in checks) == expected
+
+
 def test_fabm_restart_placeholder_without_yaml_fails(roots):
     config = {"fabm": {"source": "ERSEM", "folder": "${FABM_FOLDER}", "ghg_scenario": "ssp245",
                        "restart_file": "${BFC}/restart_{fabm}.nc"}}
