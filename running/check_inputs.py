@@ -327,7 +327,8 @@ def _list_fabm_files(config: dict, start: str, stop: str, fabm_yaml_path: Option
         ok, detail = _check_file(path, var=var, expect_time=expect_time)
         checks.append(InputCheck(category, desc, path, ok, detail))
 
-    _add("fabm dependency", "FABM gelbstoff absorption", fabm_folder / "ADY_gle.nc",
+    _add("fabm dependency", "FABM gelbstoff absorption",
+         fabm_folder / _resolve_data_path(fabm_cfg.get("gelbstoff_file") or "ADY_gle.nc"),
          "gelbstoff_absorption_satellite")
 
     # Atmospheric CO2/N2O and N-deposition -- as fabm.py's configure_fabm:

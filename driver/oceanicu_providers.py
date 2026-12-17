@@ -594,6 +594,27 @@ def register_oceanicu_providers() -> dict[str, ChoiceSpec]:
                     importance=Importance.BASIC,
                 ),
                 ParameterSpec(
+                    name="gelbstoff_file",
+                    type=TypeRef(kind="path"),
+                    default="ADY_gle.nc",
+                    help=(
+                        "gelbstoff absorption climatology for ERSEM "
+                        "(variable gelbstoff_absorption_satellite), relative to `folder` "
+                        "unless absolute. ADY_gle.nc is PML's AMM7 file (0 on AMM7 land, "
+                        "which includes the Belts/western Baltic); ADY_gle_nse.nc is it on "
+                        "the NSe model grid with those cells filled "
+                        "(NSe/make_light_inputs_nse.py) -- use with gelbstoff_on_grid: true."
+                    ),
+                    importance=Importance.BASIC,
+                ),
+                ParameterSpec(
+                    name="gelbstoff_on_grid",
+                    type=TypeRef(kind="scalar", scalar_type="bool"),
+                    default=False,
+                    help="gelbstoff_file is already on the model grid (no horizontal interpolation)",
+                    importance=Importance.BASIC,
+                ),
+                ParameterSpec(
                     name="ghg_scenario",
                     type=TypeRef(kind="scalar", scalar_type="str", nullable=True),
                     default=None,

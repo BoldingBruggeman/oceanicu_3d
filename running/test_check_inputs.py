@@ -158,3 +158,12 @@ def test_expand_year_glob_january_buffer(tmp_path):
         (tmp_path / f"f_{y}.nc").write_text("")
     got = ci._expand_year_glob(str(tmp_path / "f_????.nc"), "2010-01-01", "2010-06-01")
     assert [Path(p).name for p in got] == ["f_2009.nc", "f_2010.nc"]
+
+
+def test_fabm_gelbstoff_file_follows_config(roots):
+    base = {"source": "ERSEM", "folder": "${FABM_FOLDER}", "ghg_scenario": "ssp245"}
+    config = {"fabm": base, "runtime": {"calendar": "noleap"}}
+    assert "ADY_gle.nc" in _paths(ci._list_fabm_files(config, "2014-01-01", "2016-01-01", None))
+    config = {"fabm": dict(base, gelbstoff_file="ADY_gle_nse.nc"), "runtime": {"calendar": "noleap"}}
+    names = _paths(ci._list_fabm_files(config, "2014-01-01", "2016-01-01", None))
+    assert "ADY_gle_nse.nc" in names and "ADY_gle.nc" not in names

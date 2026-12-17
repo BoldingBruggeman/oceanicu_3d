@@ -223,10 +223,10 @@ data_assignments:
   constant_value: 0.2
   pre_transform_scale: 1.0
   pre_transform_offset: 0.0
-  on_grid: false
+  on_grid: true
   climatology: true
-  file: ${KD490_FOLDER}/KD490_clim.nc
-  variable: KD490_filled
+  file: ${KD490_FOLDER}/KD490_clim_nse.nc
+  variable: KD490
 - target: open_boundary.temp
   kind: boundary_type
   boundary_condition_type: SPONGE
@@ -859,3 +859,5 @@ fabm:
     file: fabm_ersem.yaml
     data_script: ${SCRIPT_FOLDER}/fabm.py:configure_fabm
     restart_file: ${FABM_RESTART_FOLDER}/restart_{fabm}.nc
+    gelbstoff_file: ADY_gle_nse.nc
+    gelbstoff_on_grid: true

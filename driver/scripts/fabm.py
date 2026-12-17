@@ -51,9 +51,12 @@ def configure_fabm(sim, domain, config: dict) -> None:
     fabm_folder = Path(resolve_data_path(fabm_cfg["folder"]))
 
     # --- ERSEM dependencies (as cfg_fabm.py's configure()) ---
+    # gelbstoff_file: relative to folder unless absolute (default ADY_gle.nc,
+    # AMM7 grid; ADY_gle_nse.nc is on the NSe grid -> gelbstoff_on_grid: true).
+    gelbstoff_path = fabm_folder / resolve_data_path(fabm_cfg.get("gelbstoff_file") or "ADY_gle.nc")
     sim.fabm.get_dependency("gelbstoff_absorption_satellite").set(
-        pygetm.input.from_nc(fabm_folder / "ADY_gle.nc", "gelbstoff_absorption_satellite"),
-        on_grid=False,
+        pygetm.input.from_nc(gelbstoff_path, "gelbstoff_absorption_satellite"),
+        on_grid=bool(fabm_cfg.get("gelbstoff_on_grid", False)),
         climatology=True,
     )
     # Atmospheric CO2/N2O: input4MIPs GHG concentrations as 15-degree latitude
