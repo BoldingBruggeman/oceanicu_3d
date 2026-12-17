@@ -182,14 +182,16 @@ def plots(outdir, lon_m, lat_m, wet, kd_src, kd_new, kd_flag, ady_src_da, ady_ne
     # Kd: what the model reads today (KD490_filled interpolated) vs new
     old_all = kd_src["KD490_filled"].interp(**pts).transpose("time", "lat", "lon").values
     raw_all = kd_src["KD490"].interp(**pts).transpose("time", "lat", "lon").values
+    # one colour scale for Kd490 and ADY (both m-1), every month/date
     norm = LogNorm(0.02, 1.0)
+    scale_label = "[m-1], log -- same scale as Kd490/ADY plots"
     for k in range(12):
         mon = datetime.date(2010, k + 1, 1).strftime("%b")
         fig, axs = plt.subplots(1, 4, figsize=(20, 5), layout="constrained")
         panel(axs[0], np.where(wet, raw_all[k], np.nan), f"Kd490 raw satellite {mon} (white: no data)", norm=norm, cbar=False)
         panel(axs[1], np.where(wet, old_all[k], np.nan), f"Kd490 used now (gaps = 0.03) {mon}", norm=norm, cbar=False)
         im = panel(axs[2], np.where(wet, kd_new[k], np.nan), f"Kd490 new {mon}", norm=norm, cbar=False)
-        fig.colorbar(im, ax=axs[:3], shrink=0.8, label="Kd490 [m-1] (log scale, same for all panels and months)")
+        fig.colorbar(im, ax=axs[:3], shrink=0.8, label="Kd490 " + scale_label)
         panel(axs[3], np.where(wet, kd_flag[k], np.nan), "new: source (blue obs, amber time-fill, red space-fill)",
               cmap=flag_cmap, vmin=-0.5, vmax=3.5, cbar=False)
         fig.suptitle(f"Kd490 [m-1], NSe model grid, {mon}")
@@ -199,13 +201,15 @@ def plots(outdir, lon_m, lat_m, wet, kd_src, kd_new, kd_flag, ady_src_da, ady_ne
     # ADY: today (bilinear incl. AMM7 land zeros) vs new, every 4th 8-day step
     old = ady_src_da.interp(**pts).transpose("time", "lat", "lon").values
     times = ady_src_da["time"].values
-    vmax = float(np.nanpercentile(ady_new[:, wet], 99.5))
+    vmax = 0.4  # for the difference panel
+    zero_red = plt.get_cmap("viridis").copy()
+    zero_red.set_bad("red")  # ADY = 0 (AMM7 land) has no place on a log scale
     for k in range(0, len(times), 4):
         day = str(times[k])[5:10]
         fig, axs = plt.subplots(1, 4, figsize=(20, 5), layout="constrained")
-        panel(axs[0], np.where(wet, old[k], np.nan), f"ADY used now {day}", vmin=0, vmax=vmax, cbar=False)
-        im = panel(axs[1], np.where(wet, ady_new[k], np.nan), f"ADY new {day}", vmin=0, vmax=vmax, cbar=False)
-        fig.colorbar(im, ax=axs[:2], shrink=0.8, label="ADY [m-1] (same for both panels and all dates)")
+        panel(axs[0], np.where(wet, old[k], np.nan), f"ADY used now {day} (red: 0)", norm=norm, cmap=zero_red, cbar=False)
+        im = panel(axs[1], np.where(wet, ady_new[k], np.nan), f"ADY new {day}", norm=norm, cmap=zero_red, cbar=False)
+        fig.colorbar(im, ax=axs[:2], shrink=0.8, label="ADY " + scale_label)
         panel(axs[2], np.where(wet, ady_new[k] - old[k], np.nan), "new - now [m-1]", cmap="RdBu_r", vmin=-vmax / 2, vmax=vmax / 2)
         panel(axs[3], np.where(wet, ady_flag[k], np.nan), "new: source (blue AMM7, red space-fill)",
               cmap=flag_cmap, vmin=-0.5, vmax=3.5, cbar=False)
