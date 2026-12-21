@@ -1151,8 +1151,9 @@ def cmd_recover_chunks(args: argparse.Namespace) -> int:
     return 0
 
 
-def _experiment_rel_root(experiment_id: str, db) -> tuple[str, list[str]]:
-    """(experiment folder relative to OCEANICU_EXPERIMENT_ROOT_BASE, names of its done chunk folders)."""
+def _experiment_info(experiment_id: str, db) -> dict:
+    """rel (folder relative to OCEANICU_EXPERIMENT_ROOT_BASE), done/running chunk
+    folder names (in chunk order) and the experiment's status, from the registry."""
     import transfer as tr
 
     base = tr.experiment_root_base()
@@ -1161,13 +1162,70 @@ def _experiment_rel_root(experiment_id: str, db) -> tuple[str, list[str]]:
         if exp is None:
             raise RuntimeError(f"no such experiment_id in registry: {experiment_id!r}")
         root = Path(rt.resolve_experiment_root(exp["experiment_root"]))
-        done = [Path(c["chunk_dir"]).name for c in rt.list_chunks(conn, experiment_id)
-                if c["status"] == "done" and c["chunk_dir"]]
+        chunks = [dict(c) for c in rt.list_chunks(conn, experiment_id) if c["chunk_dir"]]
+        status = exp["status"]
     try:
         rel = str(root.resolve().relative_to(base.resolve()))
     except ValueError:
         raise RuntimeError(f"{root} is not under OCEANICU_EXPERIMENT_ROOT_BASE={base}")
-    return rel, [d for d in done if (root / d).is_dir()]
+    return {
+        "rel": rel, "status": status,
+        "done": [Path(c["chunk_dir"]).name for c in chunks if c["status"] == "done"],
+        "running": [Path(c["chunk_dir"]).name for c in chunks if c["status"] == "running"],
+    }
+
+
+def _experiment_rel_root(experiment_id: str, db) -> tuple[str, list[str]]:
+    """(experiment folder relative to OCEANICU_EXPERIMENT_ROOT_BASE, names of its done chunk folders)."""
+    import transfer as tr
+
+    info = _experiment_info(experiment_id, db)
+    root = tr.experiment_root_base() / info["rel"]
+    return info["rel"], [d for d in info["done"] if (root / d).is_dir()]
+
+
+def _transfer_synced(args: argparse.Namespace) -> int:
+    """transfer --list-synced / --remove-synced."""
+    import transfer as tr
+
+    if args.remove_synced:
+        if not args.experiment_id:
+            raise RuntimeError("--remove-synced needs --experiment-id (the registry says which chunks are "
+                               "done and which one is running)")
+        info = _experiment_info(args.experiment_id, getattr(args, "db", None))
+        rel = info["rel"]
+        complete = info["status"] in ("complete", "complete_with_warnings")
+        keep = None if (complete or args.include_last_restart or not info["done"]) else info["done"][-1]
+        only = None
+        if args.chunk:
+            root = tr.experiment_root_base() / rel
+            only = [p.name for p in tr.chunk_dirs_matching(root, args.chunk)]
+        log = tr.Logger(tr.requests_dir() / "logs" / f"{tr.now_stamp()}_{rel.replace('/', '__')}_remove.log")
+        log(f"{args.experiment_id}: status {info['status']}, {len(info['done'])} done chunk(s), "
+            f"running: {', '.join(info['running']) or 'none'}"
+            + (f"; keeping restart of {keep}" if keep else ""))
+        with tr.transfer_lock():
+            tr.remove_synced(rel, done_chunks=info["done"], running_chunks=info["running"], keep_restart_of=keep,
+                             dest=args.dest, yes=args.yes, only_chunks=only, log=log)
+        if args.yes:
+            tr.push_log(log.path, args.dest)
+        return 0
+
+    if bool(args.experiment_id) == bool(args.path):
+        raise RuntimeError("--list-synced needs --experiment-id or --path")
+    rel = args.path.strip("/") if args.path else _experiment_info(args.experiment_id, getattr(args, "db", None))["rel"]
+    rows = tr.synced_summary(rel)
+    if not rows:
+        print(f"{rel}: nothing synced yet (ledger {tr.ledger_path(rel)})")
+        return 0
+    print(f"{rel}  (ledger {tr.ledger_path(rel)})")
+    print(f"  {'folder':32} {'synced':>8} {'size':>12} {'still here':>10} {'size':>12}")
+    tot = [0, 0, 0, 0]
+    for name, n, b, n_here, b_here in rows:
+        print(f"  {name:32} {n:8d} {tr.fmt_gb(b):>12} {n_here:10d} {tr.fmt_gb(b_here):>12}")
+        tot = [tot[0] + n, tot[1] + b, tot[2] + n_here, tot[3] + b_here]
+    print(f"  {'total':32} {tot[0]:8d} {tr.fmt_gb(tot[1]):>12} {tot[2]:10d} {tr.fmt_gb(tot[3]):>12}")
+    return 0
 
 
 def cmd_transfer(args: argparse.Namespace) -> int:
@@ -1177,6 +1235,9 @@ def cmd_transfer(args: argparse.Namespace) -> int:
     in the background (the queue cron returns at once); by hand or from
     cron it runs in the foreground."""
     import transfer as tr
+
+    if args.list_synced or args.remove_synced:
+        return _transfer_synced(args)
 
     if args.pending_requests:
         if args.experiment_id or args.path or args.chunk:
@@ -1509,6 +1570,20 @@ def main() -> int:
                     help="only report the size to send and the free space there")
     tf.add_argument("--exclude", action="append", metavar="PATTERN", help="extra rsync --exclude, repeatable")
     tf.add_argument("--foreground", action="store_true", help="don't detach, even when applied from the queue")
+    tf_mode = tf.add_mutually_exclusive_group()
+    tf_mode.add_argument("--list-synced", action="store_true",
+                         help="per chunk folder: files in the ledger of synced files, and how much of it "
+                              "is still here unchanged")
+    tf_mode.add_argument("--remove-synced", action="store_true",
+                         help="with --experiment-id: remove here files that are in the ledger, unchanged "
+                              "since the sync, still identical at the destination (checked now) and inside a "
+                              "done chunk folder. Never experiment files, a running chunk, or the newest done "
+                              "chunk's restart (unless the experiment is complete or --include-last-restart). "
+                              "Only reports, unless --yes")
+    tf.add_argument("--yes", action="store_true", help="with --remove-synced: really remove")
+    tf.add_argument("--include-last-restart", action="store_true",
+                    help="with --remove-synced: also the newest done chunk's restart (the run can then not "
+                         "continue from it here)")
     tf.add_argument("--log-file", default=None, help=argparse.SUPPRESS)
 
     ds = sub.add_parser(

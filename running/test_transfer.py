@@ -210,3 +210,86 @@ def test_same_second_add_then_pause_applies_add_first(tmp_path, monkeypatch):
     assert r.returncode == 0, r.stderr + r.stdout
     statuses = {c["action"]: c["status"] for c in yaml.safe_load(queue.read_text())["commands"]}
     assert statuses == {"add": "applied", "pause": "applied"}, r.stderr + r.stdout
+
+
+# ----------------------------------------------------------------------
+# Ledger of synced files and --remove-synced
+# ----------------------------------------------------------------------
+
+def test_ledger_written_after_transfer(tree):
+    base, root, dest = tree
+    (base / "transfer_requests").mkdir()
+    tr.write_request(REL, root, root / "000_20100101_20150101", 0)
+    assert tr.process_requests(min_free_gb=0) == 0
+    rows = tr.read_ledger(REL, base)
+    assert f"{REL}/000_20100101_20150101/nse_3d.nc" in rows
+    assert f"{REL}/gotm.yaml" in rows
+    assert not any(".ices_daily_compression_tmp" in p for p in rows)
+    assert not any("001_" in p for p in rows)
+    assert (dest / tr.REMOTE_LOGS_DIRNAME / "synced" / tr.ledger_path(REL, base).name).exists()
+    summary = {r[0]: r for r in tr.synced_summary(REL, base)}
+    assert summary["000_20100101_20150101"][1] == 3 and summary["000_20100101_20150101"][3] == 3
+
+
+@pytest.fixture
+def registered(tree, tmp_path, monkeypatch):
+    """Chunks 0 and 1 done, chunk 2 running; everything synced."""
+    import experiment_tracking as rt
+    base, root, dest = tree
+    (root / "s.py").write_text("")
+    (root / "c.yaml").write_text("runtime: {calendar: standard}\n")
+    run2 = root / "002_20200101_20250101"
+    run2.mkdir()
+    (run2 / "nse_3d.nc").write_bytes(b"w" * 100)
+    db = tmp_path / "reg.sqlite"
+    monkeypatch.setenv("OCEANICU_EXPERIMENT_DB", str(db))
+    monkeypatch.setenv("OCEANICU_DB_BACKUP_EVERY_N_WRITES", "0")
+    r = _cli("add", "--experiment-id", REL, "--experiment-root", REL, "--script", "s.py", "--config", "c.yaml",
+             "--initial-date", "2010-01-01", "--stop-date", "2030-01-01", "--chunk-multiplier", "5")
+    assert r.returncode == 0, r.stderr
+    with rt.connect(str(db)) as conn:
+        for i, name in enumerate(["000_20100101_20150101", "001_20150101_20200101", "002_20200101_20250101"]):
+            rt.start_chunk(conn, experiment_id=REL, chunk_index=i, start=name[4:12], stop=name[13:21],
+                           chunk_dir=str(root / name), load_restart=None, save_restart=str(root / name / "r.nc"))
+            if i < 2:
+                rt.finish_chunk(conn, experiment_id=REL, chunk_index=i, exit_code=0)
+    assert tr.transfer_experiment(REL, whole=True, min_free_gb=0, base=base) == 0
+    return base, root, dest
+
+
+def test_list_synced_cli(registered):
+    r = _cli("transfer", "--list-synced", "--experiment-id", REL)
+    assert r.returncode == 0, r.stderr
+    assert "000_20100101_20150101" in r.stdout and "total" in r.stdout
+
+
+def test_remove_synced_dry_run_then_yes(registered):
+    base, root, dest = registered
+    c0, c1, c2 = (root / n for n in ("000_20100101_20150101", "001_20150101_20200101", "002_20200101_20250101"))
+    (c0 / "nse_3d.nc").write_bytes(b"y" * 1000)            # changed since the sync (same size, new mtime)
+    os.utime(c0 / "nse_3d.nc", (1, 1))
+    (dest / REL / "001_20150101_20200101" / "slurm-1.out").unlink()  # gone at the destination
+
+    r = _cli("transfer", "--remove-synced", "--experiment-id", REL)
+    assert r.returncode == 0, r.stderr
+    assert "would remove" in r.stdout
+    assert (c0 / "restart_x_20150101.nc").exists()  # nothing removed without --yes
+
+    r = _cli("transfer", "--remove-synced", "--experiment-id", REL, "--yes")
+    assert r.returncode == 0, r.stderr
+    assert not (c0 / "restart_x_20150101.nc").exists()
+    assert not (c0 / "slurm-1.out").exists()
+    assert (c0 / "nse_3d.nc").exists()                      # changed since the sync
+    assert (c0 / tr.REMOVED_MARKER).exists()
+    assert not (c1 / "nse_3d.nc").exists()
+    assert (c1 / "restart_x_20200101.nc").exists()          # newest done chunk's restart
+    assert (c1 / "slurm-1.out").exists()                    # not identical at the destination
+    assert (c2 / "nse_3d.nc").exists()                      # running chunk
+    for name in ("gotm.yaml", "generated_nse_cmip6.py", "s.py", "notes.txt"):
+        assert (root / name).exists(), name                 # experiment files
+    assert (dest / REL / "000_20100101_20150101" / "restart_x_20150101.nc").exists()
+
+
+def test_remove_synced_needs_experiment_id(registered):
+    r = _cli("transfer", "--remove-synced", "--path", REL)
+    assert r.returncode == 1 and "needs --experiment-id" in r.stderr

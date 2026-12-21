@@ -37,7 +37,7 @@ import sys
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Any, Iterable, Optional
 
 DEFAULT_DEST = "bb-server1:/data/OceanICU/DTU"
 DEFAULT_MIN_FREE_GB = 500.0
@@ -260,18 +260,227 @@ def transfer_experiment(rel: str, *, chunks: Optional[list[str]] = None, chunk_d
                             f"(minimum {min_free_gb:g} GB, --min-free)")
     if size == 0:
         log(f"{rel}: nothing new to send")
+        record_synced(base, rel, items, dest, log=log)
         return 0
     t0 = datetime.now()
     res = subprocess.run(build_rsync_cmd(base, rel, items, dest, dry_run=False, excludes=excludes),
                          capture_output=True, text=True)
-    changed = sum(1 for line in res.stdout.splitlines() if line.startswith("<f"))
+    changed = sum(1 for line in res.stdout.splitlines() if line[:2] in ("<f", ">f"))
     secs = max((datetime.now() - t0).total_seconds(), 1.0)
     if res.returncode not in RSYNC_OK:
         log(f"{rel}: rsync FAILED rc={res.returncode}: {res.stderr.strip()[-1000:]}")
         return res.returncode or 1
     log(f"{rel}: sent {changed} file(s), {fmt_gb(size)} in {secs / 60:.1f} min "
         f"({size / secs / 1e6:.1f} MB/s)" + (" (some files vanished, rc=24)" if res.returncode == 24 else ""))
+    record_synced(base, rel, items, dest, log=log)
     return 0
+
+
+# ----------------------------------------------------------------------
+# Ledger of synced files, and removal on demand
+# ----------------------------------------------------------------------
+# transfer_requests/synced/<rel with / -> __>.tsv, one row per file (path relative
+# to OCEANICU_EXPERIMENT_ROOT_BASE): size, mtime, synced_at, dest. A row is only
+# written when the file exists at the destination with the same size right after
+# a successful transfer. Removal (remove_synced) re-checks both sides.
+
+LEDGER_FIELDS = ["path", "size", "mtime", "synced_at", "dest"]
+REMOVED_MARKER = "REMOVED_AFTER_SYNC.txt"
+
+
+def _skip(rel_path: str) -> bool:
+    parts = rel_path.split("/")
+    return any(p in (".ices_daily_compression_tmp", "__pycache__") or ".attempt-" in p for p in parts)
+
+
+def local_files(base: Path, items: Iterable[Path]) -> dict[str, os.stat_result]:
+    """Files of items (files or folders), keyed by path relative to base."""
+    out: dict[str, os.stat_result] = {}
+    for item in items:
+        if item.is_file():
+            out[str(item.relative_to(base))] = item.stat()
+            continue
+        for dirpath, dirnames, filenames in os.walk(item):
+            dirnames[:] = [d for d in dirnames if not _skip(d)]
+            for fn in filenames:
+                p = Path(dirpath) / fn
+                rel = str(p.relative_to(base))
+                if not _skip(rel) and p.is_file() and not p.is_symlink():
+                    out[rel] = p.stat()
+    return out
+
+
+def remote_sizes(dest: str, rel: str) -> dict[str, int]:
+    """{path relative to base: size} of every file under <dest>/<rel>."""
+    host, path = split_dest(destination(dest))
+    target = f"{path.rstrip('/')}/{rel}"
+    if host is None:
+        out = {}
+        if Path(target).is_dir():
+            for p in Path(target).rglob("*"):
+                if p.is_file():
+                    out[f"{rel}/{p.relative_to(target)}"] = p.stat().st_size
+        return out
+    res = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30", host,
+         f"cd {shlex.quote(target)} 2>/dev/null && find . -type f -printf '%s\\t%P\\n' || true"],
+        capture_output=True, text=True, timeout=1800,
+    )
+    if res.returncode != 0:
+        raise TransferError(f"couldn't list {host}:{target}: {res.stderr.strip()}")
+    out = {}
+    for line in res.stdout.splitlines():
+        size, _, name = line.partition("\t")
+        if size.isdigit() and name:
+            out[f"{rel}/{name}"] = int(size)
+    return out
+
+
+def ledger_path(rel: str, base: Optional[Path] = None) -> Path:
+    return requests_dir(base) / "synced" / (rel.strip("/").replace("/", "__") + ".tsv")
+
+
+def read_ledger(rel: str, base: Optional[Path] = None) -> dict[str, dict]:
+    p = ledger_path(rel, base)
+    rows: dict[str, dict] = {}
+    if not p.exists():
+        return rows
+    for line in p.read_text().splitlines()[1:]:
+        vals = line.split("\t")
+        if len(vals) == len(LEDGER_FIELDS):
+            row: dict[str, Any] = dict(zip(LEDGER_FIELDS, vals))
+            row["size"], row["mtime"] = int(row["size"]), int(row["mtime"])
+            rows[row["path"]] = row
+    return rows
+
+
+def write_ledger(rel: str, rows: dict[str, dict], base: Optional[Path] = None) -> Path:
+    p = ledger_path(rel, base)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.tmp")
+    lines = ["\t".join(LEDGER_FIELDS)]
+    lines += ["\t".join(str(rows[k][f]) for f in LEDGER_FIELDS) for k in sorted(rows)]
+    tmp.write_text("\n".join(lines) + "\n")
+    tmp.rename(p)
+    return p
+
+
+def record_synced(base: Path, rel: str, items: list[Path], dest: str, log=print) -> int:
+    """After a successful transfer: add every file of items that is at dest with
+    the same size to the ledger. Returns the number of files recorded."""
+    dest = destination(dest)
+    local = local_files(base, items)
+    remote = remote_sizes(dest, rel)
+    rows = read_ledger(rel, base)
+    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    n = 0
+    for path, st in local.items():
+        if remote.get(path) == st.st_size:
+            rows[path] = {"path": path, "size": st.st_size, "mtime": int(st.st_mtime),
+                          "synced_at": stamp, "dest": dest}
+            n += 1
+    missing = len(local) - n
+    p = write_ledger(rel, rows, base)
+    push_ledger(p, dest)
+    log(f"{rel}: {n} file(s) recorded as synced" + (f", {missing} not (yet) identical at {dest}" if missing else ""))
+    return n
+
+
+def push_ledger(ledger: Path, dest: Optional[str] = None) -> None:
+    """Copy a ledger to <dest>/_transfer_logs/synced/ (best effort; -R creates synced/)."""
+    dest = destination(dest)
+    subprocess.run(["rsync", "-tR", "--chmod=D2775,F664", "-e", "ssh -o BatchMode=yes -o ConnectTimeout=30",
+                    f"{ledger.parent.parent}/./{ledger.parent.name}/{ledger.name}", f"{dest}/{REMOTE_LOGS_DIRNAME}/"],
+                   capture_output=True, text=True)
+
+
+def _chunk_of(path: str, rel: str) -> Optional[str]:
+    sub = path[len(rel) + 1:] if path.startswith(rel + "/") else path
+    return sub.split("/")[0] if "/" in sub else None
+
+
+def synced_summary(rel: str, base: Optional[Path] = None) -> list[tuple]:
+    """Per chunk folder (or '(experiment files)'): (name, files synced, bytes synced,
+    files still here unchanged, bytes still here unchanged)."""
+    base = base or experiment_root_base()
+    acc: dict[str, list[int]] = {}
+    for path, row in read_ledger(rel, base).items():
+        key = _chunk_of(path, rel) or "(experiment files)"
+        a = acc.setdefault(key, [0, 0, 0, 0])
+        a[0] += 1
+        a[1] += row["size"]
+        p = base / path
+        if p.is_file():
+            st = p.stat()
+            if st.st_size == row["size"] and int(st.st_mtime) == row["mtime"]:
+                a[2] += 1
+                a[3] += row["size"]
+    return [(k, *v) for k, v in sorted(acc.items())]
+
+
+def remove_synced(rel: str, *, done_chunks: list[str], running_chunks: list[str], keep_restart_of: Optional[str],
+                  dest: Optional[str] = None, yes: bool = False, base: Optional[Path] = None,
+                  only_chunks: Optional[list[str]] = None, log=print) -> tuple[int, int]:
+    """Delete, here, files that are in the ledger, unchanged since the sync, still
+    at dest with the same size (checked now), and inside a done chunk folder.
+    Never: experiment-level files, running chunks, restart_*.nc of keep_restart_of.
+    Without yes, only reports. Returns (files, bytes) removed or removable."""
+    base = base or experiment_root_base()
+    dest = destination(dest)
+    rows = read_ledger(rel, base)
+    if not rows:
+        raise TransferError(f"{rel}: nothing in the ledger ({ledger_path(rel, base)}) -- transfer it first")
+    allowed = set(done_chunks) - set(running_chunks)
+    if only_chunks is not None:
+        allowed &= set(only_chunks)
+    remote = remote_sizes(dest, rel)
+    todo: list[tuple[Path, int]] = []
+    kept: dict[str, int] = {}
+    for path, row in rows.items():
+        chunk = _chunk_of(path, rel)
+        p = base / path
+        reason = None
+        if chunk is None:
+            reason = "experiment file"
+        elif chunk not in allowed:
+            reason = "chunk not done, running or not selected"
+        elif chunk == keep_restart_of and Path(path).name.startswith("restart_"):
+            reason = "restart of the newest done chunk"
+        elif not p.is_file():
+            continue  # already gone
+        elif p.stat().st_size != row["size"] or int(p.stat().st_mtime) != row["mtime"]:
+            reason = "changed since the sync"
+        elif remote.get(path) != row["size"]:
+            reason = f"not (identical) at {dest} any more"
+        if reason:
+            if p.is_file():
+                kept[reason] = kept.get(reason, 0) + 1
+            continue
+        todo.append((p, row["size"]))
+    nbytes = sum(s for _, s in todo)
+    for reason, n in sorted(kept.items()):
+        log(f"{rel}: keeping {n} file(s): {reason}")
+    if not yes:
+        log(f"{rel}: would remove {len(todo)} file(s), {fmt_gb(nbytes)} (add --yes to remove)")
+        return len(todo), nbytes
+    touched = set()
+    for p, _ in todo:
+        p.unlink()
+        touched.add(p.parent)
+    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    chunks_done = sorted({c for p, _ in todo if (c := _chunk_of(str(p.relative_to(base)), rel))})
+    for chunk in chunks_done:
+        d = base / rel / chunk
+        for sub in sorted((x for x in d.rglob("*") if x.is_dir()), key=lambda x: -len(x.parts)):
+            try:
+                sub.rmdir()
+            except OSError:
+                pass
+        with open(d / REMOVED_MARKER, "a") as fh:
+            fh.write(f"{stamp}: files synced to {dest}/{rel}/{chunk} were removed here "
+                     f"(oceanicu-experiments transfer --remove-synced)\n")
+    log(f"{rel}: removed {len(todo)} file(s), {fmt_gb(nbytes)} from {len(chunks_done)} chunk folder(s)")
+    return len(todo), nbytes
 
 
 def push_log(log_file: Path, dest: Optional[str] = None) -> None:

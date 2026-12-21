@@ -1557,6 +1557,26 @@ be left (bb-server1's `/data` filled up completely on 2026-12-21). One
 transfer at a time (`transfer_requests/.lock`). Logs are in
 `transfer_requests/logs/` and copied to `DTU/_transfer_logs/`.
 
+**What has been synced, and removing it here on demand.** After every
+successful transfer, each sent file that is at the destination with the
+same size goes into a ledger,
+`transfer_requests/synced/<experiment path with / as __>.tsv` (path, size,
+mtime, time of sync, destination), copied to `DTU/_transfer_logs/synced/`.
+Nothing is ever removed automatically.
+
+- `transfer --list-synced --experiment-id ID` (or `--path REL`): per
+  chunk folder, what has been synced and how much of it is still here.
+- `transfer --remove-synced --experiment-id ID [--chunk N] [--yes]`:
+  without `--yes` only reports. It removes only files that are in the
+  ledger, unchanged here since the sync (size and mtime), still at the
+  destination with the same size (checked again now) and inside a chunk
+  folder the registry has as `done`. Never touched: the experiment's own
+  files, a running chunk, and the restart of the newest done chunk
+  (needed to continue), unless the experiment is complete or
+  `--include-last-restart` is given. Emptied chunk folders keep a
+  `REMOVED_AFTER_SYNC.txt`. Works queued as well, e.g.
+  `oceanicu-experiments --queue ... transfer --remove-synced --experiment-id ID --yes`.
+
 `oceanicu-experiments --queue ... disk-space [--experiment-id ID]` asks
 the HPC for `df`/quota (and `du -sh` per experiment). Read the answer,
 and the outcome of any queued command, from orca with
