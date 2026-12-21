@@ -203,12 +203,18 @@ def experiment_files(root: Path) -> list[Path]:
     return files
 
 
+REPLACED_DIRNAME = "_replaced"
+
+
 def build_rsync_cmd(base: Path, rel: str, items: list[Path], dest: str, *, dry_run: bool,
-                    excludes: Iterable[str] = ()) -> list[str]:
+                    excludes: Iterable[str] = (), backup_stamp: Optional[str] = None) -> list[str]:
     """One rsync call, -R (relative) from base/./rel/..., so every item lands at
-    dest/rel/... with the same layout as under OCEANICU_EXPERIMENT_ROOT_BASE."""
+    dest/rel/... with the same layout as under OCEANICU_EXPERIMENT_ROOT_BASE.
+    A file that gets replaced at dest is moved to dest/_replaced/<stamp>/rel/...
+    (never silently overwritten)."""
     cmd = ["rsync", "-rlt", "-u", "--partial", "-R", "--chmod=D2775,F664",
-           "-e", "ssh -o BatchMode=yes -o ConnectTimeout=30"]
+           "-e", "ssh -o BatchMode=yes -o ConnectTimeout=30",
+           "--backup", f"--backup-dir={REPLACED_DIRNAME}/{backup_stamp or now_stamp()}"]
     if dry_run:
         cmd += ["--dry-run", "--stats"]
     else:
@@ -226,10 +232,13 @@ def build_rsync_cmd(base: Path, rel: str, items: list[Path], dest: str, *, dry_r
 def transfer_experiment(rel: str, *, chunks: Optional[list[str]] = None, chunk_dirs: Optional[list[Path]] = None,
                         whole: bool = False, dest: Optional[str] = None, min_free_gb: float = DEFAULT_MIN_FREE_GB,
                         size_only: bool = False, excludes: Iterable[str] = (), base: Optional[Path] = None,
-                        log=print) -> int:
+                        overwrite: bool = False, log=print) -> int:
     """Push chunk folders (plus the experiment's own files) of one experiment.
     rel: experiment folder relative to OCEANICU_EXPERIMENT_ROOT_BASE.
-    whole=True sends the entire folder (minus *.attempt-*). Returns 0 on success."""
+    whole=True sends the entire folder (minus *.attempt-*). Returns 0 on success.
+    A chunk folder that already holds files at dest this transfer didn't put there
+    (not in the ledger, not identical) is refused unless overwrite; with overwrite
+    the files it replaces go to dest/_replaced/<stamp>/."""
     base = base or experiment_root_base()
     dest = destination(dest)
     root = base / rel
@@ -243,6 +252,25 @@ def transfer_experiment(rel: str, *, chunks: Optional[list[str]] = None, chunk_d
             raise TransferError(f"{rel}: no chunk folders given or found")
         items = [*experiment_files(root), *dirs]
 
+    foreign = foreign_files(base, rel, items, remote_listing(dest, rel))
+    if foreign:
+        for chunk, paths in sorted(foreign.items(), key=lambda kv: kv[0] or ""):
+            where = chunk or "experiment files"
+            log(f"{rel}: {where}: {len(paths)} file(s) at {dest} not put there by this transfer, e.g. "
+                f"{paths[0]}" + (" -- replaced ones go to " + REPLACED_DIRNAME + "/" if overwrite or chunk is None else ""))
+        bad_chunks = sorted(c for c in foreign if c is not None)
+        if bad_chunks and not overwrite:
+            if whole:
+                raise TransferError(f"refused: {', '.join(bad_chunks)} already at {dest}/{rel} with other "
+                                    f"files (an earlier copy or version); check, then --overwrite")
+            items = [i for i in items if not (i.is_dir() and i.name in bad_chunks)]
+            log(f"{rel}: skipping {', '.join(bad_chunks)} (already at {dest} with other files; "
+                f"check, then transfer --overwrite)")
+            if not any(i.is_dir() for i in items):
+                raise TransferError(f"refused: every chunk folder already at {dest}/{rel} with other files; "
+                                    f"check, then --overwrite")
+
+    stamp = now_stamp()
     stats = subprocess.run(build_rsync_cmd(base, rel, items, dest, dry_run=True, excludes=excludes),
                            capture_output=True, text=True)
     if stats.returncode not in RSYNC_OK:
@@ -258,12 +286,14 @@ def transfer_experiment(rel: str, *, chunks: Optional[list[str]] = None, chunk_d
     if left < min_free_gb * 1e9:
         raise TransferError(f"refused: only {fmt_gb(left)} would be left on {dest} "
                             f"(minimum {min_free_gb:g} GB, --min-free)")
+    partial = bool(foreign) and not overwrite and any(c is not None for c in foreign)
     if size == 0:
         log(f"{rel}: nothing new to send")
         record_synced(base, rel, items, dest, log=log)
-        return 0
+        return 2 if partial else 0
     t0 = datetime.now()
-    res = subprocess.run(build_rsync_cmd(base, rel, items, dest, dry_run=False, excludes=excludes),
+    res = subprocess.run(build_rsync_cmd(base, rel, items, dest, dry_run=False, excludes=excludes,
+                                         backup_stamp=stamp),
                          capture_output=True, text=True)
     changed = sum(1 for line in res.stdout.splitlines() if line[:2] in ("<f", ">f"))
     secs = max((datetime.now() - t0).total_seconds(), 1.0)
@@ -273,7 +303,7 @@ def transfer_experiment(rel: str, *, chunks: Optional[list[str]] = None, chunk_d
     log(f"{rel}: sent {changed} file(s), {fmt_gb(size)} in {secs / 60:.1f} min "
         f"({size / secs / 1e6:.1f} MB/s)" + (" (some files vanished, rc=24)" if res.returncode == 24 else ""))
     record_synced(base, rel, items, dest, log=log)
-    return 0
+    return 2 if partial else 0  # 2: sent what it could, refused chunks wait for a decision
 
 
 # ----------------------------------------------------------------------
@@ -310,29 +340,58 @@ def local_files(base: Path, items: Iterable[Path]) -> dict[str, os.stat_result]:
     return out
 
 
-def remote_sizes(dest: str, rel: str) -> dict[str, int]:
-    """{path relative to base: size} of every file under <dest>/<rel>."""
+def remote_listing(dest: str, rel: str) -> dict[str, tuple[int, int]]:
+    """{path relative to base: (size, mtime)} of every file under <dest>/<rel>."""
     host, path = split_dest(destination(dest))
     target = f"{path.rstrip('/')}/{rel}"
+    out: dict[str, tuple[int, int]] = {}
     if host is None:
-        out = {}
         if Path(target).is_dir():
             for p in Path(target).rglob("*"):
                 if p.is_file():
-                    out[f"{rel}/{p.relative_to(target)}"] = p.stat().st_size
+                    st = p.stat()
+                    out[f"{rel}/{p.relative_to(target)}"] = (st.st_size, int(st.st_mtime))
         return out
     res = subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30", host,
-         f"cd {shlex.quote(target)} 2>/dev/null && find . -type f -printf '%s\\t%P\\n' || true"],
+         f"cd {shlex.quote(target)} 2>/dev/null && find . -type f -printf '%s\\t%T@\\t%P\\n' || true"],
         capture_output=True, text=True, timeout=1800,
     )
     if res.returncode != 0:
         raise TransferError(f"couldn't list {host}:{target}: {res.stderr.strip()}")
-    out = {}
     for line in res.stdout.splitlines():
-        size, _, name = line.partition("\t")
-        if size.isdigit() and name:
-            out[f"{rel}/{name}"] = int(size)
+        parts = line.split("\t", 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[2]:
+            out[f"{rel}/{parts[2]}"] = (int(parts[0]), int(float(parts[1])))
+    return out
+
+
+def remote_sizes(dest: str, rel: str) -> dict[str, int]:
+    """{path relative to base: size} of every file under <dest>/<rel>."""
+    return {k: v[0] for k, v in remote_listing(dest, rel).items()}
+
+
+def foreign_files(base: Path, rel: str, items: list[Path], remote: dict[str, tuple[int, int]],
+                  excludes: Iterable[str] = ()) -> dict[Optional[str], list[str]]:
+    """Files at the destination, inside what items would write to, that this
+    transfer didn't put there: not in the ledger with that size, and not an
+    identical copy (same size and mtime) of the local file. Keyed by chunk folder
+    (None for experiment-level files)."""
+    rows = read_ledger(rel, base)
+    out: dict[Optional[str], list[str]] = {}
+    targets = [str(i.relative_to(base)) for i in items]
+    for path, (size, mtime) in remote.items():
+        if _skip(path) or not any(path == t or path.startswith(t + "/") for t in targets):
+            continue
+        row = rows.get(path)
+        if row is not None and row["size"] == size:
+            continue
+        local = base / path
+        if local.is_file():
+            st = local.stat()
+            if st.st_size == size and int(st.st_mtime) == mtime:
+                continue
+        out.setdefault(_chunk_of(path, rel), []).append(path)
     return out
 
 

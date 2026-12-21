@@ -293,3 +293,79 @@ def test_remove_synced_dry_run_then_yes(registered):
 def test_remove_synced_needs_experiment_id(registered):
     r = _cli("transfer", "--remove-synced", "--path", REL)
     assert r.returncode == 1 and "needs --experiment-id" in r.stderr
+
+
+# ----------------------------------------------------------------------
+# Never overwrite silently (Ricardo, 2026-12-21)
+# ----------------------------------------------------------------------
+
+def _foreign_copy(dest, name="000_20100101_20150101"):
+    d = dest / REL / name
+    d.mkdir(parents=True)
+    (d / "nse_3d.nc").write_bytes(b"OLD" * 10)   # an earlier version, not from this transfer
+    (d / "only_old.nc").write_text("old")
+    os.utime(d / "nse_3d.nc", (1, 1))
+    return d
+
+
+def test_chunk_with_foreign_files_is_refused(tree):
+    base, root, dest = tree
+    d = _foreign_copy(dest)
+    rc = tr.transfer_experiment(REL, chunks=["0", "1"], min_free_gb=0, base=base)
+    assert rc == 2
+    assert (d / "nse_3d.nc").read_bytes() == b"OLD" * 10          # untouched
+    assert (dest / REL / "001_20150101_20200101" / "nse_3d.nc").exists()  # the other chunk went
+    rows = tr.read_ledger(REL, base)
+    assert not any("000_" in p for p in rows)
+
+
+def test_request_with_foreign_chunk_stays_pending(tree):
+    base, root, dest = tree
+    _foreign_copy(dest)
+    (base / "transfer_requests").mkdir()
+    req = tr.write_request(REL, root, root / "000_20100101_20150101", 0)
+    assert req is not None
+    assert tr.process_requests(min_free_gb=0) == 1
+    assert req.exists()
+
+
+def test_overwrite_keeps_replaced_files(tree):
+    base, root, dest = tree
+    d = _foreign_copy(dest)
+    rc = tr.transfer_experiment(REL, chunks=["0"], min_free_gb=0, base=base, overwrite=True)
+    assert rc == 0
+    assert (d / "nse_3d.nc").stat().st_size == 1000
+    kept = list((dest / tr.REPLACED_DIRNAME).glob(f"*/{REL}/000_20100101_20150101/nse_3d.nc"))
+    assert len(kept) == 1 and kept[0].read_bytes() == b"OLD" * 10
+    assert (d / "only_old.nc").exists()                            # never --delete
+
+
+def test_own_earlier_transfer_is_not_foreign(tree):
+    """A rerun of a chunk this tool sent before replaces it without --overwrite,
+    and the old file is kept in _replaced/."""
+    base, root, dest = tree
+    assert tr.transfer_experiment(REL, chunks=["0"], min_free_gb=0, base=base) == 0
+    f = root / "000_20100101_20150101" / "nse_3d.nc"
+    f.write_bytes(b"z" * 1000)
+    os.utime(f, (2_000_000_000, 2_000_000_000))
+    assert tr.transfer_experiment(REL, chunks=["0"], min_free_gb=0, base=base) == 0
+    assert (dest / REL / "000_20100101_20150101" / "nse_3d.nc").read_bytes() == b"z" * 1000
+    assert list((dest / tr.REPLACED_DIRNAME).glob(f"*/{REL}/000_20100101_20150101/nse_3d.nc"))
+
+
+def test_identical_existing_copy_is_not_foreign(tree):
+    base, root, dest = tree
+    src = root / "000_20100101_20150101"
+    (dest / REL).mkdir(parents=True)
+    subprocess.run(["rsync", "-a", "--exclude", ".ices_daily_compression_tmp/", f"{src}/",
+                    f"{dest / REL / src.name}/"], check=True)
+    assert tr.transfer_experiment(REL, chunks=["0"], min_free_gb=0, base=base) == 0
+
+
+def test_cli_overwrite_flag(tree):
+    base, root, dest = tree
+    _foreign_copy(dest)
+    r = _cli("transfer", "--path", REL, "--chunk", "0", "--min-free", "0")
+    assert r.returncode == 1 and "--overwrite" in r.stdout  # the only chunk asked for was refused
+    r = _cli("transfer", "--path", REL, "--chunk", "0", "--min-free", "0", "--overwrite")
+    assert r.returncode == 0, r.stderr

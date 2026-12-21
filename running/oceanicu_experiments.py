@@ -1270,6 +1270,8 @@ def cmd_transfer(args: argparse.Namespace) -> int:
             child += ["--chunk", str(c)]
         for ex in args.exclude or []:
             child += ["--exclude", ex]
+        if args.overwrite:
+            child += ["--overwrite"]
         if args.dest:
             child += ["--dest", args.dest]
         log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1286,13 +1288,16 @@ def cmd_transfer(args: argparse.Namespace) -> int:
         with tr.transfer_lock():
             rc = tr.transfer_experiment(rel, chunks=None if whole else [str(c) for c in chunks], whole=whole,
                                         dest=args.dest, min_free_gb=args.min_free, size_only=args.size_only,
-                                        excludes=args.exclude or [], log=log)
+                                        excludes=args.exclude or [], overwrite=args.overwrite, log=log)
     except tr.TransferError as exc:
         log(f"ERROR: {exc}")
         rc = 1
     if not args.size_only:
         tr.push_log(log.path, args.dest)
-    if rc:
+    if rc == 2:
+        print(f"transfer of {rel}: some chunk folders refused (already at the destination with other "
+              f"files); see the log, then --overwrite if they may be replaced", file=sys.stderr)
+    elif rc:
         print(f"transfer of {rel} failed (rc={rc})", file=sys.stderr)
     return rc
 
@@ -1570,6 +1575,10 @@ def main() -> int:
                     help="only report the size to send and the free space there")
     tf.add_argument("--exclude", action="append", metavar="PATTERN", help="extra rsync --exclude, repeatable")
     tf.add_argument("--foreground", action="store_true", help="don't detach, even when applied from the queue")
+    tf.add_argument("--overwrite", action="store_true",
+                    help="also send chunk folders that already exist at the destination with files this "
+                         "transfer didn't put there (an earlier copy or version). Files it replaces are kept "
+                         "in <dest>/_replaced/<stamp>/. Never used by --pending-requests")
     tf_mode = tf.add_mutually_exclusive_group()
     tf_mode.add_argument("--list-synced", action="store_true",
                          help="per chunk folder: files in the ledger of synced files, and how much of it "

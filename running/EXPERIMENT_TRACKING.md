@@ -1557,6 +1557,23 @@ be left (bb-server1's `/data` filled up completely on 2026-12-21). One
 transfer at a time (`transfer_requests/.lock`). Logs are in
 `transfer_requests/logs/` and copied to `DTU/_transfer_logs/`.
 
+**Never overwritten silently.** rsync replaces a file that arrives under
+the same name (`-u` only spares files that are newer at the destination),
+e.g. when an experiment is rerun under the same name. So:
+
+- Every file a transfer replaces at the destination is moved to
+  `DTU/_replaced/<stamp>/<experiment path>/...` first (`--backup-dir`),
+  never lost. Clean that up by hand once checked.
+- Before sending, the destination is listed. A chunk folder that already
+  holds files this transfer didn't put there (not in the ledger, and not
+  an identical copy: same size and mtime) is refused and logged, e.g. a
+  copy made by hand or an earlier version. The other chunks still go.
+  `transfer --overwrite` sends it anyway (replaced files still go to
+  `_replaced/`). `--pending-requests` never overwrites: such a request
+  stays pending until someone decides. Experiment-level files
+  (`generated_*`, `gotm.yaml`, ...) are replaced, but kept in `_replaced/`.
+- No `--delete`: files only the old version had stay at the destination.
+
 **What has been synced, and removing it here on demand.** After every
 successful transfer, each sent file that is at the destination with the
 same size goes into a ledger,
