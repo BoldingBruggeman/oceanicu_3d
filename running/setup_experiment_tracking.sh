@@ -199,6 +199,14 @@ case "$role" in
         echo "  ever reaped once its start_time is >4 days old -- never a false positive"
         echo "  from a merely-slow squeue or a brief network blip."
         echo
+        echo "Optional FIFTH cron, on the LOGIN NODE specifically (needs outbound reach)"
+        echo "-- pushes every chunk that finished with exit 0 to bb-server1:/data/OceanICU/DTU"
+        echo "(EXPERIMENT_TRACKING.md 'Transferring finished chunks to bb-server1'). Turn it"
+        echo "on with: mkdir $path/transfer_requests"
+        echo "  crontab -e   # on the login node -- then add a line like:"
+        echo "  0 */3 * * * OCEANICU_EXPERIMENT_DB=$path/submission_registry.sqlite OCEANICU_EXPERIMENT_ROOT_BASE=$path $scripts_dir/bin/oceanicu-experiments transfer --pending-requests >> $queue_dir/transfer.log 2>&1"
+        echo "  ssh/rsync to bb-server1 must work without a password from cron."
+        echo
         echo "Optional FIFTH cron, on the LOGIN NODE specifically (it needs outbound"
         echo "reach; compute nodes don't have it, same restriction as the registry push"
         echo "above) -- pushes getm*.log files out to bb-server1 on a schedule, mirroring"

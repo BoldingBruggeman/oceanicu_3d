@@ -70,6 +70,10 @@ def _args_dict_to_cli(args_dict: dict) -> list[str]:
             if value:
                 cli.append(flag)
             continue
+        if isinstance(value, (list, tuple)):
+            # Repeatable flags (action="append"), e.g. transfer --chunk 0 --chunk 1.
+            cli.extend(f"{flag}={item}" for item in value if item is not None)
+            continue
         # --flag=value, so a value starting with "-" isn't read as an option.
         cli.append(f"{flag}={value}")
     return cli
@@ -363,16 +367,22 @@ def main() -> int:
     # is preserved regardless of which person's file an entry lives in.
     sources: dict[Path, dict] = {}
     pending: list[tuple[Path, dict]] = []
+    ordered: list[tuple[str, int, Path, dict]] = []
     for qp in queue_paths:
         # _load_queue_data also tolerates a bare list (the pre-wrapper
         # format some older/hand-made queue files still use) instead of
         # crashing on .get -- matching normalization lives in
         # oceanicu_experiments.py's _queue_command.
         sources[qp] = _load_queue_data(qp)
-        for entry in sources[qp].get("commands", []):
+        for pos, entry in enumerate(sources[qp].get("commands", [])):
             if entry.get("status") == "pending":
-                pending.append((qp, entry))
-    pending.sort(key=lambda item: item[1].get("queued_at", ""))
+                ordered.append((entry.get("queued_at", ""), -pos, qp, entry))
+    # queued_at has one-second resolution and _queue_command puts the newest
+    # entry on top: within the same second, the entry further down the file
+    # was queued first (an `add` and its `pause` in one second must apply
+    # add-first). Hence -pos as the tie-breaker.
+    ordered.sort(key=lambda item: (item[0], item[1]))
+    pending = [(qp, entry) for _, _, qp, entry in ordered]
 
     if not pending:
         total = sum(len(d.get("commands", [])) for d in sources.values())
@@ -437,6 +447,8 @@ def main() -> int:
             result = subprocess.run(
                 [sys.executable, str(OCEANICU_EXPERIMENTS_SCRIPT), "--db", args.db, action, *cli_args],
                 capture_output=True, text=True,
+                # Tells long-running commands (transfer) to detach so this cron returns.
+                env={**os.environ, "OCEANICU_APPLYING_QUEUE": "1"},
             )
             if result.returncode == 0:
                 entry["status"] = "applied"

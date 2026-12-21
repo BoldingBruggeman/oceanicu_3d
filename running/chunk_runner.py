@@ -476,6 +476,14 @@ def _main_tracked(args: argparse.Namespace) -> int:
             conn, experiment_id=args.experiment_id, chunk_index=chunk_index,
             exit_code=exit_code, nan_detected=False, user=user,
         )
+    if exit_code == 0:
+        # Picked up by the login node's `transfer --pending-requests` cron
+        # (compute nodes can't reach bb-server1). Only when
+        # $OCEANICU_EXPERIMENT_ROOT_BASE/transfer_requests/ exists.
+        import transfer
+        req = transfer.write_request(args.experiment_id, experiment_root, chunk_dir, chunk_index)
+        if req:
+            print(f"transfer requested: {req.name}")
 
     return 0 if exit_code == 0 else 2
 

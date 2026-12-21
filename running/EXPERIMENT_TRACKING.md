@@ -1514,6 +1514,54 @@ anything else in the tree (driver scripts, real `.nc` output, restarts)
 -- `--include 'getm*.log'` is a strict whitelist, same shape as every
 other sync in this pipeline.
 
+## Transferring finished chunks to bb-server1
+
+Finished runs go to `bb-server1:/data/OceanICU/DTU/` (or
+`$OCEANICU_TRANSFER_DEST`), under the same relative path as under
+`OCEANICU_EXPERIMENT_ROOT_BASE`, e.g.
+`DTU/NSe/CMIP6/GFDL-ESM4/ssp126/p01EM_avc/000_20100101_20150101/`. The
+copy is `running/transfer.py`; it always runs on the **login node**
+(compute nodes can't reach bb-server1).
+
+- **Automatically, per chunk.** When a chunk ends with exit 0,
+  `chunk_runner.py` writes a request file to
+  `$OCEANICU_EXPERIMENT_ROOT_BASE/transfer_requests/` -- only if that
+  folder exists, which is the on/off switch. A login-node cron runs
+  `oceanicu-experiments transfer --pending-requests` every 3 hours and
+  pushes exactly those chunks. A request that went through moves to
+  `transfer_requests/done/`; a failed one (no space, network) stays and is
+  retried next time.
+
+  ```bash
+  # on the login node
+  0 */3 * * * OCEANICU_EXPERIMENT_DB=/path/submission_registry.sqlite OCEANICU_EXPERIMENT_ROOT_BASE=/path/experiments /path/to/oceanicu_3d/running/bin/oceanicu-experiments transfer --pending-requests >> /path/hpc_commands/transfer.log 2>&1
+  ```
+
+- **By hand or queued, for runs that finished earlier.**
+  `oceanicu-experiments --queue ... transfer --experiment-id ID` sends
+  all its `done` chunks (`--chunk N` repeatable for specific ones);
+  `--path REL` sends a folder (whole, or `--chunk`). `--size-only` only
+  reports the size and the free space. Applied from the queue it detaches
+  and runs in the background, so the 15-minute queue cron isn't held up.
+
+Every push sends the chunk folder whole (output, restarts, `getm*.log`,
+`slurm-*.out`) plus the experiment's own `generated_*`, `fabm*.yaml`,
+`gotm.yaml` and `chunk_runner.log`. `*.attempt-*` folders,
+`.ices_daily_compression_tmp/` and `__pycache__/` are left out. rsync
+`-rlt -u --partial`, never `--delete`; files arrive group-writable
+(`--chmod=D2775,F664`).
+
+Before copying, the size is compared with the free space at the
+destination: it refuses if less than `--min-free` GB (default 500) would
+be left (bb-server1's `/data` filled up completely on 2026-12-21). One
+transfer at a time (`transfer_requests/.lock`). Logs are in
+`transfer_requests/logs/` and copied to `DTU/_transfer_logs/`.
+
+`oceanicu-experiments --queue ... disk-space [--experiment-id ID]` asks
+the HPC for `df`/quota (and `du -sh` per experiment). Read the answer,
+and the outcome of any queued command, from orca with
+`oceanicu-experiments queue-result [--action disk-space] [--id cmd-...]`.
+
 ## What's not built yet
 
 - **No folder scanning.** `add`/`remove` are the only way experiments enter or

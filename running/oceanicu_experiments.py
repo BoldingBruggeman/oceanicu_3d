@@ -278,7 +278,7 @@ def _queue_command(queue_path: Path, args: argparse.Namespace) -> int:
     entry through this exact same CLI (reconstructed from the stored
     args, as real --flag values) -- so queuing and running directly go
     through identical validation/behavior, nothing duplicated here."""
-    if args.cmd in ("list", "show", "stage"):
+    if args.cmd in ("list", "show", "stage", "queue-result"):
         print(f"ERROR: {args.cmd!r} doesn't touch a registry -- nothing to queue.", file=sys.stderr)
         return 1
 
@@ -310,9 +310,9 @@ def _queue_command(queue_path: Path, args: argparse.Namespace) -> int:
     call_args = {k: v for k, v in vars(args).items() if k not in _QUEUE_EXCLUDE_KEYS}
     cmd_id = f"cmd-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(2)}"
     # Prepended, not appended -- newest entry on top for anyone eyeballing
-    # the file by hand. Purely cosmetic: get_commands_and_update_registry.py
-    # explicitly sorts by queued_at before applying anything, so this has
-    # zero effect on actual processing order.
+    # the file by hand. get_commands_and_update_registry.py sorts by
+    # queued_at before applying, and within the same second by position
+    # (lower in the file = queued earlier), so this order is relied on.
     commands.insert(0, {
         "id": cmd_id,
         "action": args.cmd,
@@ -1151,6 +1151,152 @@ def cmd_recover_chunks(args: argparse.Namespace) -> int:
     return 0
 
 
+def _experiment_rel_root(experiment_id: str, db) -> tuple[str, list[str]]:
+    """(experiment folder relative to OCEANICU_EXPERIMENT_ROOT_BASE, names of its done chunk folders)."""
+    import transfer as tr
+
+    base = tr.experiment_root_base()
+    with rt.connect(db) as conn:
+        exp = rt.get_experiment(conn, experiment_id)
+        if exp is None:
+            raise RuntimeError(f"no such experiment_id in registry: {experiment_id!r}")
+        root = Path(rt.resolve_experiment_root(exp["experiment_root"]))
+        done = [Path(c["chunk_dir"]).name for c in rt.list_chunks(conn, experiment_id)
+                if c["status"] == "done" and c["chunk_dir"]]
+    try:
+        rel = str(root.resolve().relative_to(base.resolve()))
+    except ValueError:
+        raise RuntimeError(f"{root} is not under OCEANICU_EXPERIMENT_ROOT_BASE={base}")
+    return rel, [d for d in done if (root / d).is_dir()]
+
+
+def cmd_transfer(args: argparse.Namespace) -> int:
+    """Push finished chunks from the HPC login node to bb-server1 (default
+    bb-server1:/data/OceanICU/DTU, $OCEANICU_TRANSFER_DEST or --dest). See
+    transfer.py. Never writes the registry. Applied from the queue it runs
+    in the background (the queue cron returns at once); by hand or from
+    cron it runs in the foreground."""
+    import transfer as tr
+
+    if args.pending_requests:
+        if args.experiment_id or args.path or args.chunk:
+            raise RuntimeError("--pending-requests takes no --experiment-id/--path/--chunk")
+        return 1 if tr.process_requests(dest=args.dest, min_free_gb=args.min_free) else 0
+
+    if bool(args.experiment_id) == bool(args.path):
+        raise RuntimeError("give exactly one of --experiment-id, --path or --pending-requests")
+    whole = False
+    if args.path:
+        rel = args.path.strip("/")
+        chunks = args.chunk or []
+        whole = not chunks
+    else:
+        rel, done = _experiment_rel_root(args.experiment_id, getattr(args, "db", None))
+        chunks = args.chunk or done
+        if not chunks:
+            raise RuntimeError(f"{args.experiment_id}: no done chunks to transfer")
+
+    background = (os.environ.get("OCEANICU_APPLYING_QUEUE") == "1" and not args.size_only
+                  and not args.foreground)
+    label = rel.replace("/", "__")
+    log_path = tr.requests_dir() / "logs" / f"{tr.now_stamp()}_{label}.log"
+    if background:
+        if not tr.lock_is_free():
+            raise RuntimeError("another transfer is running (lock held) -- queue it again later")
+        child = [sys.executable, str(Path(__file__).resolve()), "transfer", "--foreground",
+                 "--path", rel, "--min-free", str(args.min_free), "--log-file", str(log_path)]
+        for c in chunks:
+            child += ["--chunk", str(c)]
+        for ex in args.exclude or []:
+            child += ["--exclude", ex]
+        if args.dest:
+            child += ["--dest", args.dest]
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(log_path, "a") as out:
+            proc = subprocess.Popen(child, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                    start_new_session=True)
+        print(f"transfer of {rel} ({len(chunks) or 'all'} chunk(s)) started in the background, "
+              f"pid {proc.pid}, log {log_path} (copied to {tr.destination(args.dest)}/"
+              f"{tr.REMOTE_LOGS_DIRNAME}/ when done)")
+        return 0
+
+    log = tr.Logger(Path(args.log_file) if args.log_file else log_path)
+    try:
+        with tr.transfer_lock():
+            rc = tr.transfer_experiment(rel, chunks=None if whole else [str(c) for c in chunks], whole=whole,
+                                        dest=args.dest, min_free_gb=args.min_free, size_only=args.size_only,
+                                        excludes=args.exclude or [], log=log)
+    except tr.TransferError as exc:
+        log(f"ERROR: {exc}")
+        rc = 1
+    if not args.size_only:
+        tr.push_log(log.path, args.dest)
+    if rc:
+        print(f"transfer of {rel} failed (rc={rc})", file=sys.stderr)
+    return rc
+
+
+def cmd_disk_space(args: argparse.Namespace) -> int:
+    """df/quota of the HPC file systems we use, du -sh of named experiments.
+    Never touches the registry. Queue it; the report comes back as the note."""
+    import transfer as tr
+
+    du_paths = [rt.resolve_experiment_root(e) for e in (args.experiment_id or [])]
+    print(tr.disk_space_report(paths=args.path or [], du_paths=du_paths))
+    return 0
+
+
+_APPLIED_REMOTE_DEFAULT = "bb-server1:/data/OceanICU/oceanicu_3d/experiments/hpc_commands"
+
+
+def cmd_queue_result(args: argparse.Namespace) -> int:
+    """Show what happened to queued commands: status and note from the newest
+    applied-queue_*.yaml files the HPC pushed back (default on bb-server1)."""
+    import transfer as tr
+
+    remote = args.remote or os.environ.get("OCEANICU_APPLIED_QUEUE_REMOTE") or _APPLIED_REMOTE_DEFAULT
+    host, path = tr.split_dest(remote)
+    script = (f"cd {shlex.quote(path)} && for f in $(ls -1t applied-queue_*.yaml 2>/dev/null | head -n {int(args.files)}); "
+              f"do echo \"--- # $f\"; cat \"$f\"; done")
+    cmd = ["ssh", "-o", "BatchMode=yes", host, script] if host else ["bash", "-c", script]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"couldn't read {remote}: {res.stderr.strip()}")
+    entries: dict[str, dict] = {}
+    for doc in yaml.safe_load_all(res.stdout):
+        if isinstance(doc, list):
+            doc = {"commands": doc}
+        for e in (doc or {}).get("commands") or []:
+            if not isinstance(e, dict) or "id" not in e:
+                continue
+            old = entries.get(e["id"])
+            if old is None or str(e.get("applied_at") or "") >= str(old.get("applied_at") or ""):
+                entries[e["id"]] = e
+    rows = sorted(entries.values(), key=lambda e: str(e.get("applied_at") or ""), reverse=True)
+    if args.id:
+        rows = [e for e in rows if e["id"] == args.id or e["id"].startswith(args.id)]
+    if args.action:
+        rows = [e for e in rows if e.get("action") == args.action]
+    rows = rows[: args.last]
+    if not rows:
+        print("no matching applied commands (newest "
+              f"{args.files} applied-queue file(s) searched; try --files more)")
+        return 1
+    for e in rows:
+        eid = (e.get("args") or {}).get("experiment_id") or ""
+        print(f"{e.get('applied_at') or '-':25}  {e.get('status') or '?':8}  {e.get('action') or '?':14}  "
+              f"{eid}  [{e['id']}]")
+        note = str(e.get("note") or "").strip()
+        if note:
+            lines = note.splitlines()
+            shown = lines if args.id else lines[:4]
+            for line in shown:
+                print(f"      {line}")
+            if len(shown) < len(lines):
+                print(f"      ... ({len(lines) - len(shown)} more line(s), --id {e['id']} shows all)")
+    return 0
+
+
 def _add_common(sp: argparse.ArgumentParser) -> None:
     """Give a subparser its own --db/--dry-run so they work AFTER the
     subcommand too (e.g. `oceanicu_experiments.py list --db X`), not just before.
@@ -1338,6 +1484,55 @@ def main() -> int:
                     help="this machine's ocean-post checkout; saved (running/ocean_post_dir.local) "
                          "and used by later pulls without it")
 
+    tf = sub.add_parser(
+        "transfer",
+        help="HPC login node only: push finished chunks (plus the experiment's generated/fabm/gotm files "
+             "and chunk_runner.log) to bb-server1:/data/OceanICU/DTU (or $OCEANICU_TRANSFER_DEST / --dest), "
+             "same relative path. Refuses if less than --min-free GB would be left there. Queued, it runs "
+             "in the background; see queue-result. Never touches the registry's contents.",
+    )
+    _add_common(tf); tf.set_defaults(func=cmd_transfer)
+    tf_what = tf.add_mutually_exclusive_group()
+    tf_what.add_argument("--experiment-id", help="all its done chunks (or only --chunk ...)")
+    tf_what.add_argument("--path", metavar="REL",
+                         help="a folder relative to OCEANICU_EXPERIMENT_ROOT_BASE: whole, or only --chunk ...")
+    tf_what.add_argument("--pending-requests", action="store_true",
+                         help="handle the request files chunk_runner left in "
+                              "$OCEANICU_EXPERIMENT_ROOT_BASE/transfer_requests/ (the 3-hourly cron)")
+    tf.add_argument("--chunk", action="append", metavar="N|DIR",
+                    help="chunk index (0, 5, ...) or chunk folder name; repeatable")
+    tf.add_argument("--dest", default=None, metavar="HOST:PATH",
+                    help="default $OCEANICU_TRANSFER_DEST or bb-server1:/data/OceanICU/DTU")
+    tf.add_argument("--min-free", type=float, default=500.0, metavar="GB",
+                    help="refuse if less than this would be left at the destination (default 500)")
+    tf.add_argument("--size-only", action="store_true",
+                    help="only report the size to send and the free space there")
+    tf.add_argument("--exclude", action="append", metavar="PATTERN", help="extra rsync --exclude, repeatable")
+    tf.add_argument("--foreground", action="store_true", help="don't detach, even when applied from the queue")
+    tf.add_argument("--log-file", default=None, help=argparse.SUPPRESS)
+
+    ds = sub.add_parser(
+        "disk-space",
+        help="df/quota of the file systems in use where this runs (queue it to ask the HPC); "
+             "du -sh per --experiment-id. Never touches the registry.",
+    )
+    _add_common(ds); ds.set_defaults(func=cmd_disk_space)
+    ds.add_argument("--experiment-id", action="append", help="also du -sh its folder; repeatable")
+    ds.add_argument("--path", action="append", help="also df this path; repeatable")
+
+    qr = sub.add_parser(
+        "queue-result",
+        help="status and note of applied queue commands, from the applied-queue_*.yaml files "
+             "the HPC pushes back (default bb-server1's hpc_commands/). Read-only.",
+    )
+    _add_common(qr); qr.set_defaults(func=cmd_queue_result)
+    qr.add_argument("--id", default=None, help="one command (prefix is enough); shows its full note")
+    qr.add_argument("--action", default=None, help="only this action, e.g. transfer or disk-space")
+    qr.add_argument("--last", type=int, default=20, help="show this many (default 20)")
+    qr.add_argument("--files", type=int, default=10, help="read the newest N applied files (default 10)")
+    qr.add_argument("--remote", default=None, metavar="HOST:PATH",
+                    help=f"default $OCEANICU_APPLIED_QUEUE_REMOTE or {_APPLIED_REMOTE_DEFAULT}")
+
     pa = sub.add_parser("pause"); _add_common(pa); pa.set_defaults(func=cmd_pause)
     g1 = pa.add_mutually_exclusive_group(required=True)
     g1.add_argument("--experiment-id")
@@ -1511,7 +1706,7 @@ def main() -> int:
 
     # --dry-run only redirects the registry to a scratch copy; these commands
     # act outside the registry (sbatch, git pull, rsync), so they would run for real.
-    if args.cmd in ("submit-chunk", "pull-code", "stage") and args.dry_run:
+    if args.cmd in ("submit-chunk", "pull-code", "stage", "transfer") and args.dry_run:
         print(f"ERROR: --dry-run doesn't work for {args.cmd} -- it acts outside the registry "
               f"(sbatch / git pull / rsync), so running it WOULD do the real thing.",
               file=sys.stderr)
