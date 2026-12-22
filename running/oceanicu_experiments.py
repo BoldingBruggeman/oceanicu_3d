@@ -1262,8 +1262,8 @@ def cmd_transfer(args: argparse.Namespace) -> int:
     label = rel.replace("/", "__")
     log_path = tr.requests_dir() / "logs" / f"{tr.now_stamp()}_{label}.log"
     if background:
-        if not tr.lock_is_free():
-            raise RuntimeError("another transfer is running (lock held) -- queue it again later")
+        # The detached child waits for the lock (--log-file marks it), so several
+        # transfers queued together, or one meeting the cron, run one after another.
         child = [sys.executable, str(Path(__file__).resolve()), "transfer", "--foreground",
                  "--path", rel, "--min-free", str(args.min_free), "--log-file", str(log_path)]
         for c in chunks:
@@ -1285,7 +1285,7 @@ def cmd_transfer(args: argparse.Namespace) -> int:
 
     log = tr.Logger(Path(args.log_file) if args.log_file else log_path)
     try:
-        with tr.transfer_lock():
+        with tr.transfer_lock(wait=bool(args.log_file)):
             rc = tr.transfer_experiment(rel, chunks=None if whole else [str(c) for c in chunks], whole=whole,
                                         dest=args.dest, min_free_gb=args.min_free, size_only=args.size_only,
                                         excludes=args.exclude or [], overwrite=args.overwrite, log=log)

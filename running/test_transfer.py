@@ -369,3 +369,23 @@ def test_cli_overwrite_flag(tree):
     assert r.returncode == 1 and "--overwrite" in r.stdout  # the only chunk asked for was refused
     r = _cli("transfer", "--path", REL, "--chunk", "0", "--min-free", "0", "--overwrite")
     assert r.returncode == 0, r.stderr
+
+
+def test_two_queued_transfers_run_one_after_another(tree):
+    """The second detached transfer waits for the first one's lock instead of failing."""
+    import time
+    base, _, dest = tree
+    env = {"OCEANICU_APPLYING_QUEUE": "1"}
+    with tr.transfer_lock(base):  # a transfer (e.g. the cron) is busy
+        r1 = _cli("transfer", "--path", REL, "--chunk", "0", "--min-free", "0", env=env)
+        r2 = _cli("transfer", "--path", REL, "--chunk", "1", "--min-free", "0", env=env)
+        assert r1.returncode == 0 and r2.returncode == 0, r1.stderr + r2.stderr
+        time.sleep(0.5)
+        assert not (dest / REL / "000_20100101_20150101").exists()
+    for _ in range(100):
+        if (dest / REL / "000_20100101_20150101" / "nse_3d.nc").exists() and \
+                (dest / REL / "001_20150101_20200101" / "nse_3d.nc").exists():
+            break
+        time.sleep(0.1)
+    assert (dest / REL / "000_20100101_20150101" / "nse_3d.nc").exists()
+    assert (dest / REL / "001_20150101_20200101" / "nse_3d.nc").exists()
