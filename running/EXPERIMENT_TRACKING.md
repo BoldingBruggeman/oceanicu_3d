@@ -1599,6 +1599,19 @@ the HPC for `df`/quota (and `du -sh` per experiment). Read the answer,
 and the outcome of any queued command, from orca with
 `oceanicu-experiments queue-result [--action disk-space] [--id cmd-...]`.
 
+`oceanicu-experiments --queue ... job-queue [--all]` asks the HPC for
+`squeue` of the user the queue runs as. Each job is matched to its
+experiment: a running job by the chunk that recorded its job id, a
+pending job by its SLURM Comment, which `run_chunk.slurm` (`_submit`) and
+`submit-chunk` set to the experiment id right after `sbatch`, best effort
+(a failing `scontrol update` never blocks a submission). Pending jobs show
+SLURM's expected start and reason. It also lists `in_progress`
+experiments with no chunk running (between chunks: waiting in a pending
+job, or stuck) and chunks the registry has as running whose job squeue no
+longer knows. `--all` adds cpus running/pending per user and `sinfo -s`.
+Never writes the registry. Jobs submitted before the label existed show
+`?` as their experiment.
+
 ## What's not built yet
 
 - **No folder scanning.** `add`/`remove` are the only way experiments enter or

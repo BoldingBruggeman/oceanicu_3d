@@ -112,7 +112,7 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import yaml
 
@@ -718,6 +718,13 @@ def cmd_submit_chunk(args: argparse.Namespace) -> int:
             print(f"ERROR: sbatch failed (rc={result.returncode}): {output}", file=sys.stderr)
         return 1
     print(result.stdout.strip())
+    job_id = result.stdout.strip().split()[-1] if result.stdout.strip() else ""
+    if job_id.isdigit():  # label for job-queue, best effort, like run_chunk.slurm's _submit
+        try:
+            subprocess.run(["scontrol", "update", f"JobId={job_id}", f"Comment={args.experiment_id}"],
+                           capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     return 0
 
 
@@ -1312,6 +1319,103 @@ def cmd_disk_space(args: argparse.Namespace) -> int:
     return 0
 
 
+_SQUEUE_FIELDS = ("job", "state", "elapsed", "limit", "nodes", "cpus", "start", "comment", "reason")
+
+
+def _squeue(argv: list[str]) -> tuple[Optional[str], str]:
+    """(stdout, "") or (None, why) -- squeue missing (not the HPC), failed or too slow."""
+    try:
+        r = subprocess.run(["squeue", *argv], capture_output=True, text=True, timeout=60)
+    except FileNotFoundError:
+        return None, "squeue not found -- job-queue only works on the HPC; queue it with --queue"
+    except subprocess.TimeoutExpired:
+        return None, "squeue timed out"
+    if r.returncode != 0:
+        return None, f"squeue failed (rc={r.returncode}): {(r.stdout + r.stderr).strip()}"
+    return r.stdout, ""
+
+
+def job_queue_report(db: Optional[str], user: str, all_users: bool = False) -> tuple[int, str]:
+    """This user's SLURM jobs, each matched to its experiment: a running chunk's
+    recorded job id first, else the job comment run_chunk.slurm sets at submission.
+    Then what squeue and the registry disagree on: in_progress experiments with no
+    chunk running (waiting for a pending job, or stuck), and chunks marked running
+    whose job squeue no longer knows. With all_users, a per-user cpu summary and sinfo."""
+    out, why = _squeue(["-h", "-u", user, "-o", "|".join(
+        ("%i", "%T", "%M", "%l", "%D", "%C", "%S", "%k", "%R"))])
+    if out is None:
+        return 1, why
+    jobs = [dict(zip(_SQUEUE_FIELDS, line.split("|", len(_SQUEUE_FIELDS) - 1)))
+            for line in out.splitlines() if line.strip()]
+
+    running: dict[str, Any] = {}
+    in_progress: list[str] = []
+    registry_note = ""
+    try:
+        with rt.connect(db) as conn:
+            running = {str(r["slurm_job_id"]): r for r in rt.list_running_chunks(conn) if r["slurm_job_id"]}
+            in_progress = [r[0] for r in conn.execute(
+                "SELECT experiment_id FROM experiments WHERE status = 'in_progress' ORDER BY experiment_id")]
+    except Exception as exc:  # the squeue part is still worth reporting
+        registry_note = f"(registry not read: {exc})"
+
+    lines = [f"host {os.uname().nodename}, user {user}, {len(jobs)} job(s)"]
+    if jobs:
+        rows = []
+        for j in jobs:
+            chunk = running.get(j["job"])
+            if chunk is not None:
+                what = f"{chunk['experiment_id']} chunk {chunk['chunk_index']} ({chunk['start'][:10]} -> {chunk['stop'][:10]})"
+            elif j["comment"] and j["comment"] != "(null)":
+                what = j["comment"]
+            else:
+                what = "?"
+            start = j["start"] if j["start"] not in ("N/A", "Unknown") else "-"
+            rows.append([j["job"], j["state"], j["elapsed"], j["limit"], j["cpus"], start, what, j["reason"]])
+        head = ["job", "state", "elapsed", "limit", "cpus", "start (expected if pending)", "experiment", "reason/nodes"]
+        widths = [max(len(str(r[i])) for r in [head, *rows]) for i in range(len(head))]
+        for r in [head, *rows]:
+            lines.append("  ".join(str(c).ljust(w) for c, w in zip(r, widths)).rstrip())
+    if registry_note:
+        lines.append(registry_note)
+    queued_ids = {j["job"] for j in jobs}
+    labelled = {j["comment"] for j in jobs}
+    busy = {r["experiment_id"] for r in running.values()}
+    waiting = [e for e in in_progress if e not in busy]
+    for e in waiting:
+        state = "a pending job carries its name" if e in labelled else \
+            "no chunk running and no job labelled with it -- waiting in an unlabelled pending job, or stuck"
+        lines.append(f"in_progress, between chunks: {e}: {state}")
+    for job_id, r in running.items():
+        if job_id not in queued_ids:
+            lines.append(f"registry says running, squeue doesn't know job {job_id}: "
+                         f"{r['experiment_id']} chunk {r['chunk_index']}")
+    if all_users:
+        everyone, why = _squeue(["-h", "-o", "%u|%T|%C"])
+        if everyone is None:
+            lines.append(why)
+        else:
+            per_user: dict[str, list[int]] = {}
+            for line in everyone.splitlines():
+                u, state, cpus = (line.split("|") + ["", "", "0"])[:3]
+                tot = per_user.setdefault(u, [0, 0])
+                tot[0 if state == "RUNNING" else 1] += int(cpus) if cpus.isdigit() else 0
+            lines.append("all users: cpus running / pending")
+            for u, (run, pend) in sorted(per_user.items(), key=lambda kv: -sum(kv[1])):
+                lines.append(f"  {u:<12} {run:>7} {pend:>7}")
+        import transfer as tr
+        lines.append(tr._run(["sinfo", "-s"], timeout=60))
+    return 0, "\n".join(lines)
+
+
+def cmd_job_queue(args: argparse.Namespace) -> int:
+    """squeue for this user on the HPC, matched to experiments. Never writes the
+    registry. Queue it; the report comes back as the note (see queue-result)."""
+    rc, report = job_queue_report(getattr(args, "db", None), os.environ.get("USER", ""), args.all)
+    print(report, file=sys.stderr if rc else sys.stdout)
+    return rc
+
+
 _APPLIED_REMOTE_DEFAULT = "bb-server1:/data/OceanICU/oceanicu_3d/experiments/hpc_commands"
 
 
@@ -1603,6 +1707,15 @@ def main() -> int:
     _add_common(ds); ds.set_defaults(func=cmd_disk_space)
     ds.add_argument("--experiment-id", action="append", help="also du -sh its folder; repeatable")
     ds.add_argument("--path", action="append", help="also df this path; repeatable")
+
+    jq = sub.add_parser(
+        "job-queue",
+        help="squeue for this user (queue it to ask the HPC): each job matched to its experiment, "
+             "expected start of pending jobs, in_progress experiments with no chunk running. "
+             "Never writes the registry.",
+    )
+    _add_common(jq); jq.set_defaults(func=cmd_job_queue)
+    jq.add_argument("--all", action="store_true", help="also cpus running/pending per user, and sinfo -s")
 
     qr = sub.add_parser(
         "queue-result",

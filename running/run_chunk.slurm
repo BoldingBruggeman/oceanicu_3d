@@ -27,6 +27,20 @@
 
 set -u
 
+# sbatch this script for experiment $1, then label the job with it (Comment), best
+# effort, so `oceanicu-experiments job-queue` can tell which experiment a PENDING
+# job is for. Returns sbatch's own exit code; the label never blocks a submission.
+_submit() {
+    local out rc
+    out=$(sbatch --export=ALL,EXPERIMENT_ID="$1",OCEANICU_EXPERIMENT_DB="$OCEANICU_EXPERIMENT_DB" "$SELF")
+    rc=$?
+    echo "$out"
+    if [ "$rc" -eq 0 ]; then
+        scontrol update JobId="${out##* }" Comment="$1" >/dev/null 2>&1 || true
+    fi
+    return "$rc"
+}
+
 if [ -z "${EXPERIMENT_ID:-}" ]; then
     echo "ERROR: EXPERIMENT_ID must be set (sbatch --export=ALL,EXPERIMENT_ID=... run_chunk.slurm)" >&2
     exit 1
@@ -161,7 +175,7 @@ with rt.connect() as conn:
     _wait_for_delay_all
     _wait_for_experiment_chunk_delay "$NEXT_EXPERIMENT_ID"
     _push_registry_snapshot_best_effort
-    sbatch --export=ALL,EXPERIMENT_ID="$NEXT_EXPERIMENT_ID",OCEANICU_EXPERIMENT_DB="$OCEANICU_EXPERIMENT_DB" "$SELF"
+    _submit "$NEXT_EXPERIMENT_ID"
     exit 0
 fi
 
@@ -180,4 +194,4 @@ _wait_for_delay_all
 _wait_for_experiment_chunk_delay "$EXPERIMENT_ID"
 _push_registry_snapshot_best_effort
 echo "$EXPERIMENT_ID: submitting next chunk"
-sbatch --export=ALL,EXPERIMENT_ID="$EXPERIMENT_ID",OCEANICU_EXPERIMENT_DB="$OCEANICU_EXPERIMENT_DB" "$SELF"
+_submit "$EXPERIMENT_ID"
