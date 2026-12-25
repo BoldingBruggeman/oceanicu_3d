@@ -1405,6 +1405,7 @@ def job_queue_report(db: Optional[str], user: str, all_users: bool = False) -> t
                 lines.append(f"  {u:<12} {run:>7} {pend:>7}")
         import transfer as tr
         lines.append(tr._run(["sinfo", "-s"], timeout=60))
+        lines.append(tr._run(["sinfo", "-N", "-o", "%.14N %.9P %.5c %.9m %.11T %.30E"], timeout=60))
     return 0, "\n".join(lines)
 
 
@@ -1715,7 +1716,7 @@ def main() -> int:
              "Never writes the registry.",
     )
     _add_common(jq); jq.set_defaults(func=cmd_job_queue)
-    jq.add_argument("--all", action="store_true", help="also cpus running/pending per user, and sinfo -s")
+    jq.add_argument("--all", action="store_true", help="also cpus running/pending per user, sinfo -s, and per node: cores, memory (MB), state, why down")
 
     qr = sub.add_parser(
         "queue-result",

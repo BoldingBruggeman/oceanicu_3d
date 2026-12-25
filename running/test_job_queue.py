@@ -27,7 +27,9 @@ def _fake_bin(tmp_path: Path, squeue_rc: int = 0) -> Path:
         "#!/bin/bash\n"
         f"[ {squeue_rc} -ne 0 ] && {{ echo 'slurm down' >&2; exit {squeue_rc}; }}\n"
         f'case " $* " in *" -u "*) cat {b}/mine.txt ;; *) cat {b}/all.txt ;; esac\n')
-    (b / "sinfo").write_text("#!/bin/bash\necho 'PARTITION AVAIL NODES(A/I/O/T)'\n")
+    (b / "sinfo").write_text("#!/bin/bash\n"
+                             "case \" $* \" in *\" -N \"*) echo 'NODELIST CPUS MEMORY STATE REASON' ;; "
+                             "*) echo 'PARTITION AVAIL NODES(A/I/O/T)' ;; esac\n")
     for f in ("squeue", "sinfo"):
         (b / f).chmod(0o755)
     return b
@@ -85,7 +87,7 @@ def test_all_users_summary(tmp_path):
     assert "all users: cpus running / pending" in r.stdout
     rict = next(ln for ln in r.stdout.splitlines() if ln.strip().startswith("rict"))
     assert rict.split()[1:] == ["183", "183"]
-    assert "PARTITION" in r.stdout
+    assert "PARTITION" in r.stdout and "NODELIST CPUS MEMORY STATE REASON" in r.stdout
 
 
 def test_squeue_failure_is_reported(tmp_path):

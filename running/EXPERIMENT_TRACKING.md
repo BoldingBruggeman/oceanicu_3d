@@ -1608,7 +1608,8 @@ pending job by its SLURM Comment, which `run_chunk.slurm` (`_submit`) and
 SLURM's expected start and reason. It also lists `in_progress`
 experiments with no chunk running (between chunks: waiting in a pending
 job, or stuck) and chunks the registry has as running whose job squeue no
-longer knows. `--all` adds cpus running/pending per user and `sinfo -s`.
+longer knows. `--all` adds cpus running/pending per user, `sinfo -s`, and per node
+its cores, memory, state and the reason it is down.
 Never writes the registry. Jobs submitted before the label existed show
 `?` as their experiment.
 
