@@ -61,3 +61,22 @@ def test_submit_chunk_asks_for_one_node_at_np_125(tmp_path):
 def test_submit_chunk_two_nodes_at_np_183(tmp_path):
     _, args = _submit(tmp_path, 183)
     assert args.startswith("--nodes=2 --ntasks-per-node=92 ")
+
+
+def test_kill_pending_cancels_only_this_experiments_pending_jobs(tmp_path):
+    b = tmp_path / "bin"
+    b.mkdir()
+    (b / "squeue").write_text("#!/bin/bash\nprintf '17442|NSe/a\\n17443|NSe/b\\n17444|(null)\\n'\n")
+    (b / "scancel").write_text(f'#!/bin/bash\necho "$@" >> {tmp_path}/cancelled\n')
+    for f in ("squeue", "scancel"):
+        (b / f).chmod(0o755)
+    env = {**os.environ, "PATH": f"{b}:{os.environ['PATH']}"}
+    r = subprocess.run([sys.executable, str(HERE / "oceanicu_experiments.py"), "kill", "--pending",
+                        "--db", str(tmp_path / "r.sqlite"), "--experiment-id", "NSe/a"],
+                       capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "cancelled").read_text().split() == ["17442"]
+    r = subprocess.run([sys.executable, str(HERE / "oceanicu_experiments.py"), "kill", "--pending",
+                        "--db", str(tmp_path / "r.sqlite"), "--experiment-id", "NSe/zzz"],
+                       capture_output=True, text=True, env=env)
+    assert r.returncode == 0 and "nothing to cancel" in r.stdout

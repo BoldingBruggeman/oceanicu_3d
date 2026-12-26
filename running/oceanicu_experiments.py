@@ -614,7 +614,14 @@ def cmd_kill(args: argparse.Namespace) -> int:
     never interrupts a chunk already running, so a paused experiment can
     still show status=running (correctly!) for a long time. This is the
     tool for "no, stop it now" without removing the experiment from the
-    registry the way `remove` does."""
+    registry the way `remove` does.
+
+    With --pending: instead scancel this experiment's jobs that are still
+    PENDING in SLURM (found by the Comment label submit-chunk/run_chunk.slurm
+    set), e.g. to resubmit them with other resources. The registry is not
+    touched: a pending job has no chunk record yet."""
+    if args.pending:
+        return _kill_pending(args)
     user = rt._current_user()
     with rt.connect(args.db) as conn:
         running = rt.get_running_chunk(conn, args.experiment_id)
@@ -646,6 +653,24 @@ def cmd_kill(args: argparse.Namespace) -> int:
     return 0
 
 
+def _kill_pending(args: argparse.Namespace) -> int:
+    import getpass
+    out, why = _squeue(["-h", "-u", getpass.getuser(), "-t", "PENDING", "-o", "%i|%k"])
+    if out is None:
+        print(f"ERROR: {why}", file=sys.stderr)
+        return 1
+    jobs = [j for j, _, k in (line.partition("|") for line in out.splitlines()) if k.strip() == args.experiment_id]
+    if not jobs:
+        print(f"{args.experiment_id}: no pending job carries its name -- nothing to cancel.")
+        return 0
+    rc = 0
+    for job in jobs:
+        ok, msg = (True, "dry run, not cancelled") if args.dry_run else rt.cancel_slurm_job(job)
+        print(f"scancel {job} (pending, {args.experiment_id}): {msg}")
+        rc = rc or (0 if ok else 1)
+    return rc
+
+
 def cmd_submit_chunk(args: argparse.Namespace) -> int:
     """Directly `sbatch run_chunk.slurm` for an ALREADY-REGISTERED
     experiment -- the one deliberate exception to get_commands_and_
@@ -656,8 +681,9 @@ def cmd_submit_chunk(args: argparse.Namespace) -> int:
     for the routine self-resubmission chain, which stays exactly as
     automatic as before.
 
-    Deliberately never touches the registry at all -- no rt.connect(),
-    no DB read/write of any kind. Just `cd running/ && sbatch
+    Only reads the registry, for the experiment's np, which sets --nodes and
+    --ntasks-per-node (rt.sbatch_resource_args); if that read fails the
+    run_chunk.slurm header applies. Never writes it. Just `cd running/ && sbatch
     --export=ALL,EXPERIMENT_ID=...`, mirroring run_chunk.slurm's own
     self-resubmission call exactly (same ALL, prefix for the same
     reason -- see its own comment on job 11233's HOME-dropping
@@ -1754,6 +1780,9 @@ def main() -> int:
                     help="scancel this experiment's currently-running chunk (if any) and mark it "
                          "failed -- unlike pause, takes effect immediately rather than at the next "
                          "chunk boundary; unlike remove, the experiment stays in the registry")
+    k.add_argument("--pending", action="store_true",
+                    help="instead scancel the experiment's jobs still PENDING in SLURM (by their "
+                         "Comment label); the registry is not touched")
 
     da = sub.add_parser(
         "delay-all",
