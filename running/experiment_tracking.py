@@ -1288,6 +1288,34 @@ def list_chunks(conn: sqlite3.Connection, experiment_id: str) -> list[sqlite3.Ro
     ).fetchall()
 
 
+def log_job_submitted(conn: sqlite3.Connection, experiment_id: str, job_id: str,
+                      user: Optional[str] = None) -> None:
+    """Record a successful sbatch for this experiment, so `list` can show it as queued
+    until its chunk starts (see queued_jobs)."""
+    _log_history(conn, experiment_id, "job_submitted", f"job {job_id}", user=user)
+    conn.commit()
+
+
+def log_job_cancelled(conn: sqlite3.Connection, experiment_id: str, job_id: str,
+                      user: Optional[str] = None) -> None:
+    _log_history(conn, experiment_id, "job_cancelled", f"job {job_id}", user=user)
+    conn.commit()
+
+
+def queued_jobs(conn: sqlite3.Connection) -> dict[str, str]:
+    """{experiment_id: job id} for experiments whose newest job_submitted /
+    job_cancelled / chunk_started event is a job_submitted: a job is in SLURM's
+    queue (or was, if it died before starting a chunk) and no chunk has started since."""
+    rows = conn.execute(
+        "SELECT h.experiment_id, h.event, h.detail FROM history h JOIN ("
+        "  SELECT experiment_id, MAX(id) AS id FROM history"
+        "  WHERE event IN ('job_submitted', 'job_cancelled', 'chunk_started') GROUP BY experiment_id"
+        ") last ON h.id = last.id"
+    ).fetchall()
+    return {r["experiment_id"]: (r["detail"] or "").removeprefix("job ")
+            for r in rows if r["event"] == "job_submitted"}
+
+
 def get_latest_chunk_indices(conn: sqlite3.Connection) -> dict[str, int]:
     """{experiment_id: highest chunk_index reached so far} for every
     experiment that has at least one chunk row -- one grouped query for

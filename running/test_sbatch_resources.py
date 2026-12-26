@@ -80,3 +80,31 @@ def test_kill_pending_cancels_only_this_experiments_pending_jobs(tmp_path):
                         "--db", str(tmp_path / "r.sqlite"), "--experiment-id", "NSe/zzz"],
                        capture_output=True, text=True, env=env)
     assert r.returncode == 0 and "nothing to cancel" in r.stdout
+
+
+def _list_status(db, exp):
+    r = subprocess.run([sys.executable, str(HERE / "oceanicu_experiments.py"), "list", "--db", str(db)],
+                       capture_output=True, text=True)
+    line = next(ln for ln in r.stdout.splitlines() if ln.startswith(exp + " "))
+    return line.split()[1]
+
+
+def test_list_shows_queued_between_submit_and_chunk_start(tmp_path):
+    r, _ = _submit(tmp_path, 125)
+    db = tmp_path / "registry.sqlite"
+    assert r.returncode == 0
+    assert _list_status(db, "NSe/a") == "queued"
+    with rt.connect(str(db)) as conn:
+        rt.start_chunk(conn, experiment_id="NSe/a", chunk_index=0, start="2020-01-01", stop="2021-01-01",
+                       chunk_dir="/tmp/x/0", load_restart=None, save_restart="/tmp/x/0/r.nc",
+                       slurm_job_id="4242")
+    assert _list_status(db, "NSe/a") == "in_progress"
+    with rt.connect(str(db)) as conn:
+        rt.finish_chunk(conn, experiment_id="NSe/a", chunk_index=0, exit_code=0)
+        rt.log_job_submitted(conn, "NSe/a", "4243")
+    assert _list_status(db, "NSe/a") == "queued"
+    with rt.connect(str(db)) as conn:
+        rt.log_job_cancelled(conn, "NSe/a", "4243")
+    assert _list_status(db, "NSe/a") == "in_progress"
+    with rt.connect(str(db)) as conn:
+        assert rt.get_experiment(conn, "NSe/a")["status"] == "in_progress"   # stored status untouched

@@ -45,6 +45,11 @@ with rt.connect() as conn:
     echo "$out"
     if [ "$rc" -eq 0 ]; then
         scontrol update JobId="${out##* }" Comment="$1" >/dev/null 2>&1 || true
+        python -c "
+import sys, experiment_tracking as rt
+with rt.connect() as conn:
+    rt.log_job_submitted(conn, sys.argv[1], sys.argv[2], user=rt._current_user())
+" "$1" "${out##* }" >/dev/null 2>&1 || true
     fi
     return "$rc"
 }

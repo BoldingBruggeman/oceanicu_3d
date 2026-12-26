@@ -618,8 +618,8 @@ def cmd_kill(args: argparse.Namespace) -> int:
 
     With --pending: instead scancel this experiment's jobs that are still
     PENDING in SLURM (found by the Comment label submit-chunk/run_chunk.slurm
-    set), e.g. to resubmit them with other resources. The registry is not
-    touched: a pending job has no chunk record yet."""
+    set), e.g. to resubmit them with other resources. Only a job_cancelled
+    history line is written: a pending job has no chunk record yet."""
     if args.pending:
         return _kill_pending(args)
     user = rt._current_user()
@@ -668,6 +668,12 @@ def _kill_pending(args: argparse.Namespace) -> int:
         ok, msg = (True, "dry run, not cancelled") if args.dry_run else rt.cancel_slurm_job(job)
         print(f"scancel {job} (pending, {args.experiment_id}): {msg}")
         rc = rc or (0 if ok else 1)
+        if ok and not args.dry_run:
+            try:
+                with rt.connect(args.db) as conn:
+                    rt.log_job_cancelled(conn, args.experiment_id, job, user=rt._current_user())
+            except Exception:  # noqa: BLE001
+                pass
     return rc
 
 
@@ -683,7 +689,8 @@ def cmd_submit_chunk(args: argparse.Namespace) -> int:
 
     Only reads the registry, for the experiment's np, which sets --nodes and
     --ntasks-per-node (rt.sbatch_resource_args); if that read fails the
-    run_chunk.slurm header applies. Never writes it. Just `cd running/ && sbatch
+    run_chunk.slurm header applies. After a successful sbatch it adds a
+    job_submitted history line (best effort), so `list` shows `queued`. Just `cd running/ && sbatch
     --export=ALL,EXPERIMENT_ID=...`, mirroring run_chunk.slurm's own
     self-resubmission call exactly (same ALL, prefix for the same
     reason -- see its own comment on job 11233's HOME-dropping
@@ -758,6 +765,11 @@ def cmd_submit_chunk(args: argparse.Namespace) -> int:
             subprocess.run(["scontrol", "update", f"JobId={job_id}", f"Comment={args.experiment_id}"],
                            capture_output=True, text=True, timeout=30)
         except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:  # so `list` shows it as queued; best effort
+            with rt.connect(args.db) as conn:
+                rt.log_job_submitted(conn, args.experiment_id, job_id, user=rt._current_user())
+        except Exception:  # noqa: BLE001
             pass
     return 0
 
@@ -897,6 +909,15 @@ def _trim_updated_at(rows: list) -> list:
     return out
 
 
+def _display_status(status: str, queued_job: Optional[str]) -> str:
+    """`queued` while a submitted job waits in SLURM and no chunk has started since
+    (the registry's own status says in_progress or failed then); the stored status
+    is left alone."""
+    if queued_job is not None and status in ("not_started", "in_progress", "failed", "interrupted"):
+        return "queued"
+    return status
+
+
 def cmd_list(args: argparse.Namespace) -> int:
     with rt.connect(args.db) as conn:
         rows = rt.list_experiments(conn, status=args.status, sort=args.sort)
@@ -907,7 +928,9 @@ def cmd_list(args: argparse.Namespace) -> int:
         # experiment has actually reached so far, one grouped query for
         # every experiment rather than a per-row lookup.
         latest = rt.get_latest_chunk_indices(conn)
-        rows = [{**dict(r), "actual_chunk": latest.get(r["experiment_id"], "")} for r in rows]
+        queued = rt.queued_jobs(conn)
+        rows = [{**dict(r), "actual_chunk": latest.get(r["experiment_id"], ""),
+                 "status": _display_status(r["status"], queued.get(r["experiment_id"]))} for r in rows]
         _print_table(_trim_updated_at(rows), _EXPERIMENT_COLUMNS, labels=_EXPERIMENT_COLUMN_LABELS)
     return 0
 
@@ -1782,7 +1805,7 @@ def main() -> int:
                          "chunk boundary; unlike remove, the experiment stays in the registry")
     k.add_argument("--pending", action="store_true",
                     help="instead scancel the experiment's jobs still PENDING in SLURM (by their "
-                         "Comment label); the registry is not touched")
+                         "Comment label); only a history line is written")
 
     da = sub.add_parser(
         "delay-all",
