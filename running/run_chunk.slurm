@@ -30,9 +30,17 @@ set -u
 # sbatch this script for experiment $1, then label the job with it (Comment), best
 # effort, so `oceanicu-experiments job-queue` can tell which experiment a PENDING
 # job is for. Returns sbatch's own exit code; the label never blocks a submission.
+# Nodes and tasks per node follow the experiment's np (see sbatch_resource_args); if that
+# can't be read, the #SBATCH header above applies.
 _submit() {
-    local out rc
-    out=$(sbatch --export=ALL,EXPERIMENT_ID="$1",OCEANICU_EXPERIMENT_DB="$OCEANICU_EXPERIMENT_DB" "$SELF")
+    local out rc res
+    res=$(python -c "
+import sys, experiment_tracking as rt
+with rt.connect() as conn:
+    print(' '.join(rt.sbatch_resource_args(rt.get_experiment(conn, sys.argv[1])['np'])))
+" "$1" 2>/dev/null) || res=""
+    # shellcheck disable=SC2086
+    out=$(sbatch $res --export=ALL,EXPERIMENT_ID="$1",OCEANICU_EXPERIMENT_DB="$OCEANICU_EXPERIMENT_DB" "$SELF")
     rc=$?
     echo "$out"
     if [ "$rc" -eq 0 ]; then

@@ -695,8 +695,16 @@ def cmd_submit_chunk(args: argparse.Namespace) -> int:
         print(f"ERROR: {run_chunk} not found -- submit-chunk only works on a machine with "
               f"run_chunk.slurm actually deployed (the HPC).", file=sys.stderr)
         return 1
+    resources = ""
+    try:  # nodes from the experiment's np; on any trouble run_chunk.slurm's header applies
+        with rt.connect(args.db) as conn:
+            exp = rt.get_experiment(conn, args.experiment_id)
+        if exp is not None:
+            resources = " ".join(rt.sbatch_resource_args(exp["np"])) + " "
+    except Exception:  # noqa: BLE001
+        pass
     sbatch_cmd = (
-        f"sbatch --export=ALL,EXPERIMENT_ID={shlex.quote(args.experiment_id)} "
+        f"sbatch {resources}--export=ALL,EXPERIMENT_ID={shlex.quote(args.experiment_id)} "
         f"{shlex.quote(str(run_chunk))}"
     )
     # bash -c so ~/.bashrc is sourced (module/conda for the cron/queue path)

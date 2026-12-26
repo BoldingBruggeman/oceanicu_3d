@@ -627,6 +627,16 @@ def get_experiment(conn: sqlite3.Connection, experiment_id: str) -> Optional[sql
     return conn.execute("SELECT * FROM experiments WHERE experiment_id = ?", (experiment_id,)).fetchone()
 
 
+def sbatch_resource_args(np: int, cores_per_node: Optional[int] = None) -> list[str]:
+    """sbatch options that fit `np` MPI tasks on as few whole nodes as possible, overriding
+    run_chunk.slurm's fixed header (--nodes=3 --ntasks-per-node=64), so a 125-task job asks
+    for 1 node and a 183-task one for 2. Cores per node from OCEANICU_CORES_PER_NODE (default 128)."""
+    cpn = cores_per_node or int(os.environ.get("OCEANICU_CORES_PER_NODE", "128"))
+    np = max(1, int(np))
+    nodes = -(-np // cpn)
+    return [f"--nodes={nodes}", f"--ntasks-per-node={-(-np // nodes)}"]
+
+
 def list_experiments(
     conn: sqlite3.Connection, *, status: Optional[str] = None, sort: Optional[str] = None,
 ) -> list[sqlite3.Row]:
